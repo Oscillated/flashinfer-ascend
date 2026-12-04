@@ -1,0 +1,13 @@
+{
+  "round": 24,
+  "axis": "MX output tile N=64",
+  "before_mean_ms": 0.242,
+  "performance": {"candidate": {"mean_ms": 0.248}},
+  "anchors_ms": {
+    "dcp-t128-b1": {"median_ms": 0.227, "std_ms": 0.022, "samples_ms": [0.247, 0.292, 0.232, 0.227, 0.226, 0.227, 0.222, 0.222]},
+    "ltp-t32-b1": {"median_ms": 0.269, "std_ms": 0.007, "samples_ms": [0.281, 0.275, 0.268, 0.271, 0.264, 0.261, 0.259, 0.271]}
+  },
+  "correctness": "dcp-t1, dcp-t128 and ltp-t32 passed",
+  "decision": "rejected",
+  "improvement": -0.025
+}

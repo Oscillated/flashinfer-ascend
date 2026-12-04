@@ -1,0 +1,4 @@
+Device_id,Level,API Name,Time(us),Count,Avg(us),Min(us),Max(us),Variance
+host,acl,aclrtGetDeviceCount,1.33,1,1.33,1.33,1.33,0
+host,acl,aclrtLaunchKernelWithHostArgs,13.66,1,13.66,13.66,13.66,0
+host,acl,aclrtSynchronizeDeviceWithTimeout,298.59,2,149.295,3.48,295.11,21262.014

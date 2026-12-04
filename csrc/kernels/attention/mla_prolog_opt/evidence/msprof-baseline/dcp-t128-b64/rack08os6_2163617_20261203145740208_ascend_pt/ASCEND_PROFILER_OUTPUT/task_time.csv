@@ -1,0 +1,2 @@
+Device_id,kernel_name,kernel_type,stream_id,task_id,task_time(us),task_start(us),task_stop(us)
+0,mla_prolog_kernel,MIX_AIC,955,107,216.786,1796281060496833.642	,1796281060497050.428	

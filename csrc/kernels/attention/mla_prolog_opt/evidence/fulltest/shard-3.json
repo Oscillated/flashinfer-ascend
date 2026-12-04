@@ -1,0 +1,48 @@
+{
+  "offset": 30,
+  "limit": 8,
+  "passed": 8,
+  "failed": 0,
+  "results": [
+    {
+      "uuid": "gen-alpha0",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=0 | query_rope: matched=1.000000 max=0 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=0 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-alpha-half",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=0 | query_rope: matched=1.000000 max=6.104e-05 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=9.313e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-eps",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: matched=1.000000 max=0 | kv_cache: kv matched=1.000000 max=1 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=9.313e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-t0",
+      "status": "passed",
+      "detail": "query: empty | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=0 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: empty | dequant_scale_q_norm: empty"
+    },
+    {
+      "uuid": "gen-negative",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: matched=1.000000 max=0 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=64 ok=True; scale matched=1.000000 max=9.779e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-merge-switch",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: empty | kv_cache: kv matched=1.000000 max=0.5 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=8.848e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-split-switch",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: matched=1.000000 max=2 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=9.313e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0.001953 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-nz",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=0 | query_rope: matched=1.000000 max=0.0002441 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=1.024e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    }
+  ]
+}

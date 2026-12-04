@@ -1,0 +1,25 @@
+{
+  "round": 9,
+  "axis": "SIMD E4M3 pack of quant FP32, one drained group at a time",
+  "before_mean_ms": 0.438,
+  "performance": {
+    "candidate": {
+      "mean_ms": 0.429
+    }
+  },
+  "anchors_ms": {
+    "dcp-t128-b1": {
+      "median_ms": 0.398,
+      "std_ms": 0.016,
+      "samples_ms": [0.413, 0.416, 0.398, 0.378, 0.379]
+    },
+    "ltp-t32-b1": {
+      "median_ms": 0.459,
+      "std_ms": 0.005,
+      "samples_ms": [0.462, 0.459, 0.451, 0.45, 0.464]
+    }
+  },
+  "correctness": "dcp-t1-b1 1536/1536 fp8 bytes after repeating the first group; dcp-t128-b1 and ltp-t32-b1 passed. A whole-row store into one FP8 UB buffer wrote NaN (byte 127). The first group of a fresh pipe also writes 127 unless that group is issued twice.",
+  "decision": "rejected",
+  "improvement": 0.021
+}

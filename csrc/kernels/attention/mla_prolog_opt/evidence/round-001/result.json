@@ -1,0 +1,40 @@
+{
+  "round": 1,
+  "axis": "device-side E8M0 transpose and pair interleave",
+  "performance": {
+    "candidate": {
+      "mean_ms": 2.066,
+      "std_ms": 0.029
+    }
+  },
+  "before_mean_ms": 7.829,
+  "anchors_ms": {
+    "dcp-t128-b1": {
+      "median_ms": 1.905,
+      "std_ms": 0.038,
+      "samples_ms": [
+        1.987,
+        1.907,
+        1.905,
+        1.876,
+        1.901
+      ]
+    },
+    "ltp-t32-b1": {
+      "median_ms": 2.228,
+      "std_ms": 0.019,
+      "samples_ms": [
+        2.266,
+        2.229,
+        2.228,
+        2.211,
+        2.215
+      ]
+    }
+  },
+  "scale_prep_median_ms": 0.22,
+  "host_gap_note": "scale prep fell from 6.03/6.16 ms to 0.22 ms; remaining end2end is about 1.9/2.2 ms",
+  "correctness": "38/38 workload.jsonl passed",
+  "kernel_sha256": "9a0dc4cbe82a06b68533580e89b2c28a898a528ecc6b7f015718935ef8aca0c8",
+  "decision": "adopted"
+}

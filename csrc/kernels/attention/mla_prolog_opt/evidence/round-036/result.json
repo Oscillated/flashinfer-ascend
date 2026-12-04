@@ -1,0 +1,517 @@
+{
+  "round": 36,
+  "decision": "rejected",
+  "criterion": "anchor precision passed; kernel changes are inside sample noise",
+  "before": {
+    "dcp-t128-b1": {
+      "end2end_us": {
+        "median": 151.64,
+        "min": 148.01,
+        "mean": 153.6615,
+        "stdev": 7.600533412721421,
+        "samples": [
+          162.36,
+          155.29,
+          156.6,
+          153.42,
+          153.42,
+          153.61,
+          155.83,
+          153.99,
+          151.04,
+          150.26,
+          150.86,
+          148.01,
+          149.08,
+          149.85,
+          152.24,
+          148.17,
+          149.32,
+          148.85,
+          148.83,
+          182.2
+        ]
+      },
+      "outputs": [
+        {
+          "shape": [
+            128,
+            12,
+            512
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            128,
+            12,
+            64
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            5388,
+            128,
+            1,
+            656
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.float32"
+        },
+        {
+          "shape": [
+            128,
+            1536
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            128,
+            48
+          ],
+          "dtype": "torch.float8_e8m0fnu"
+        }
+      ],
+      "core_us": {
+        "median": 44.8895,
+        "min": 43.457,
+        "mean": 45.083,
+        "stdev": 1.2580732433822304,
+        "samples": [
+          44.741,
+          45.038,
+          44.157,
+          45.494,
+          44.071,
+          46.857,
+          43.457,
+          46.849
+        ]
+      },
+      "csv": "results/continuation/round35-dcp-t128-b1/catlass/rack08os6_1356092_20261203193527560_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_names": [
+        "mla_prolog_kernel"
+      ],
+      "profiled_kernels": 8,
+      "full_launch_us": {
+        "median": 44.8895,
+        "min": 43.457,
+        "mean": 45.083,
+        "stdev": 1.2580732433822304,
+        "samples": [
+          44.741,
+          45.038,
+          44.157,
+          45.494,
+          44.071,
+          46.857,
+          43.457,
+          46.849
+        ]
+      },
+      "aic_mac_time(us)": 7.282500000000001,
+      "aic_mte1_time(us)": 5.653499999999999,
+      "aic_mte2_time(us)": 13.529499999999999,
+      "aic_fixpipe_time(us)": 5.403499999999999,
+      "aiv_vec_time(us)": 25.976,
+      "aiv_mte2_time(us)": 3.3630000000000004,
+      "aiv_mte3_time(us)": 0.883,
+      "source_sha256": "eace1df1785d32262f9c69ba21ea01e7fc0c17b52a68e08ca0c8b995c54b5273"
+    },
+    "ltp-t32-b1": {
+      "end2end_us": {
+        "median": 165.455,
+        "min": 160.95,
+        "mean": 170.015,
+        "stdev": 14.502499784519907,
+        "samples": [
+          175.35,
+          170.26,
+          167.51,
+          165.36,
+          166.51,
+          163.78,
+          164.95,
+          166.11,
+          172.76,
+          164.56,
+          164.57,
+          161.0,
+          161.82,
+          221.41,
+          166.96,
+          162.27,
+          161.33,
+          165.55,
+          160.95,
+          197.29
+        ]
+      },
+      "outputs": [
+        {
+          "shape": [
+            32,
+            96,
+            576
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            11136,
+            128,
+            1,
+            656
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.float32"
+        },
+        {
+          "shape": [
+            32,
+            1536
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            32,
+            48
+          ],
+          "dtype": "torch.float8_e8m0fnu"
+        }
+      ],
+      "core_us": {
+        "median": 52.620000000000005,
+        "min": 52.117,
+        "mean": 52.986375,
+        "stdev": 0.8895383935342132,
+        "samples": [
+          53.069,
+          52.64,
+          52.218,
+          52.549,
+          52.117,
+          52.6,
+          54.426,
+          54.272
+        ]
+      },
+      "csv": "results/continuation/round35-ltp-t32-b1/catlass/rack08os6_1356095_20261203193527746_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_names": [
+        "mla_prolog_kernel"
+      ],
+      "profiled_kernels": 8,
+      "full_launch_us": {
+        "median": 52.620000000000005,
+        "min": 52.117,
+        "mean": 52.986375,
+        "stdev": 0.8895383935342132,
+        "samples": [
+          53.069,
+          52.64,
+          52.218,
+          52.549,
+          52.117,
+          52.6,
+          54.426,
+          54.272
+        ]
+      },
+      "aic_mac_time(us)": 7.187,
+      "aic_mte1_time(us)": 9.2055,
+      "aic_mte2_time(us)": 22.335,
+      "aic_fixpipe_time(us)": 18.372,
+      "aiv_vec_time(us)": 23.674,
+      "aiv_mte2_time(us)": 1.162,
+      "aiv_mte3_time(us)": 0.224,
+      "source_sha256": "eace1df1785d32262f9c69ba21ea01e7fc0c17b52a68e08ca0c8b995c54b5273"
+    }
+  },
+  "after": {
+    "dcp-t128-b1": {
+      "end2end_us": {
+        "median": 158.65,
+        "min": 154.31,
+        "mean": 160.517,
+        "stdev": 8.020122784202508,
+        "samples": [
+          169.41,
+          162.88,
+          160.24,
+          159.83,
+          159.31,
+          162.35,
+          160.09,
+          158.68,
+          157.09,
+          158.62,
+          156.87,
+          156.16,
+          154.31,
+          158.04,
+          164.71,
+          156.26,
+          155.72,
+          154.61,
+          154.53,
+          190.63
+        ]
+      },
+      "outputs": [
+        {
+          "shape": [
+            128,
+            12,
+            512
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            128,
+            12,
+            64
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            5388,
+            128,
+            1,
+            656
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.float32"
+        },
+        {
+          "shape": [
+            128,
+            1536
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            128,
+            48
+          ],
+          "dtype": "torch.float8_e8m0fnu"
+        }
+      ],
+      "core_us": {
+        "median": 44.692,
+        "min": 42.979,
+        "mean": 44.495000000000005,
+        "stdev": 1.0452391387346998,
+        "samples": [
+          42.979,
+          44.799,
+          43.328,
+          45.519,
+          44.585,
+          45.654,
+          43.685,
+          45.411
+        ]
+      },
+      "csv": "results/continuation/round36-dcp-t128-b1/catlass/rack08os6_1362678_20261203193648465_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_names": [
+        "mla_prolog_kernel"
+      ],
+      "profiled_kernels": 8,
+      "full_launch_us": {
+        "median": 44.692,
+        "min": 42.979,
+        "mean": 44.495000000000005,
+        "stdev": 1.0452391387346998,
+        "samples": [
+          42.979,
+          44.799,
+          43.328,
+          45.519,
+          44.585,
+          45.654,
+          43.685,
+          45.411
+        ]
+      },
+      "aic_mac_time(us)": 7.202500000000001,
+      "aic_mte1_time(us)": 5.59,
+      "aic_mte2_time(us)": 13.375,
+      "aic_fixpipe_time(us)": 5.3125,
+      "aiv_vec_time(us)": 23.4005,
+      "aiv_mte2_time(us)": 3.0835,
+      "aiv_mte3_time(us)": 0.881,
+      "source_sha256": "c2ba27a025d6dcc14019d18791abc854182a4a58acb3a805a4330c7284ac2c39"
+    },
+    "ltp-t32-b1": {
+      "end2end_us": {
+        "median": 160.285,
+        "min": 156.4,
+        "mean": 163.3505,
+        "stdev": 8.794137087017873,
+        "samples": [
+          173.15,
+          164.19,
+          162.61,
+          160.13,
+          161.51,
+          159.49,
+          160.35,
+          162.42,
+          159.0,
+          167.9,
+          160.22,
+          158.4,
+          160.94,
+          158.67,
+          157.96,
+          156.4,
+          157.45,
+          159.15,
+          171.55,
+          195.52
+        ]
+      },
+      "outputs": [
+        {
+          "shape": [
+            32,
+            96,
+            576
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            11136,
+            128,
+            1,
+            656
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.bfloat16"
+        },
+        {
+          "shape": [
+            0
+          ],
+          "dtype": "torch.float32"
+        },
+        {
+          "shape": [
+            32,
+            1536
+          ],
+          "dtype": "torch.float8_e4m3fn"
+        },
+        {
+          "shape": [
+            32,
+            48
+          ],
+          "dtype": "torch.float8_e8m0fnu"
+        }
+      ],
+      "core_us": {
+        "median": 52.596000000000004,
+        "min": 51.884,
+        "mean": 52.653,
+        "stdev": 0.4789682363461806,
+        "samples": [
+          52.522,
+          52.551,
+          52.696,
+          52.35,
+          51.884,
+          52.641,
+          53.088,
+          53.492
+        ]
+      },
+      "csv": "results/continuation/round36-ltp-t32-b1/catlass/rack08os6_1362655_20261203193648513_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_names": [
+        "mla_prolog_kernel"
+      ],
+      "profiled_kernels": 8,
+      "full_launch_us": {
+        "median": 52.596000000000004,
+        "min": 51.884,
+        "mean": 52.653,
+        "stdev": 0.4789682363461806,
+        "samples": [
+          52.522,
+          52.551,
+          52.696,
+          52.35,
+          51.884,
+          52.641,
+          53.088,
+          53.492
+        ]
+      },
+      "aic_mac_time(us)": 7.156,
+      "aic_mte1_time(us)": 9.163499999999999,
+      "aic_mte2_time(us)": 22.2575,
+      "aic_fixpipe_time(us)": 18.347,
+      "aiv_vec_time(us)": 17.211,
+      "aiv_mte2_time(us)": 1.181,
+      "aiv_mte3_time(us)": 0.224,
+      "source_sha256": "c2ba27a025d6dcc14019d18791abc854182a4a58acb3a805a4330c7284ac2c39"
+    }
+  }
+}

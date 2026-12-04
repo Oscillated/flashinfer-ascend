@@ -1,0 +1,17 @@
+{
+  "round": 19,
+  "axis": "pack each MX weight N-panel into a contiguous Kx128 block",
+  "before_mean_ms": 0.276,
+  "performance": {"candidate": {"mean_ms": 0.286}},
+  "anchors_ms": {
+    "dcp-t128-b1": {"median_ms": 0.27, "std_ms": 0.017, "samples_ms": [0.317, 0.284, 0.273, 0.265, 0.267, 0.265, 0.274, 0.26]},
+    "ltp-t32-b1": {"median_ms": 0.302, "std_ms": 0.008, "samples_ms": [0.315, 0.319, 0.307, 0.3, 0.297, 0.301, 0.302, 0.298]}
+  },
+  "kernel_us": {
+    "dcp-t128-b1": {"duration": 131.956, "aic_mte2": 28.983, "aic_mac": 8.408},
+    "ltp-t32-b1": {"duration": 186.79, "aic_mte2": 61.833, "aic_mac": 11.975}
+  },
+  "correctness": "dcp-t1, dcp-t128, ltp-t32 and gen-nz passed. MTE2 did not drop: DCP 29 us, LTP 62 us.",
+  "decision": "rejected",
+  "improvement": -0.036
+}

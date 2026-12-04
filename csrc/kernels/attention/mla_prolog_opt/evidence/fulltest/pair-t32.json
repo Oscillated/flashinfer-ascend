@@ -1,0 +1,18 @@
+{
+  "offset": 2,
+  "limit": 2,
+  "passed": 2,
+  "failed": 0,
+  "results": [
+    {
+      "uuid": "dcp-t32-b1",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=4 | query_rope: matched=1.000000 max=2 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=9.779e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "dcp-t32-b64",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=0.5 | query_rope: matched=1.000000 max=2 | kv_cache: kv matched=1.000000 max=1 ok=True; kr matched=1.000000 max=0.01562 ok=True; scale matched=1.000000 max=1.583e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    }
+  ]
+}

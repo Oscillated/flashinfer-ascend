@@ -1,0 +1,8 @@
+{
+  "round": 22,
+  "axis": "load 512 K into L1, then four 128-K mmads",
+  "before_mean_ms": 0.276,
+  "performance": {"candidate": {"mean_ms": null}},
+  "correctness": "dcp-t1-b1 failed: query matched 0.025, query_norm matched 0.043, kv matched 0.992. Slicing a 512-K zN L1 tile back into 128-K mmads does not preserve K order.",
+  "decision": "rejected"
+}

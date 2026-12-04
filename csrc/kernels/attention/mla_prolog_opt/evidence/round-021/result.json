@@ -1,0 +1,17 @@
+{
+  "round": 21,
+  "axis": "prepack MX weight B as zN so GM to L1 is a flat copy",
+  "before_mean_ms": 0.276,
+  "performance": {"candidate": {"mean_ms": 0.264}},
+  "anchors_ms": {
+    "dcp-t128-b1": {"median_ms": 0.25, "std_ms": 0.01, "samples_ms": [0.26, 0.252, 0.276, 0.248, 0.255, 0.249, 0.244, 0.247]},
+    "ltp-t32-b1": {"median_ms": 0.278, "std_ms": 0.005, "samples_ms": [0.287, 0.283, 0.279, 0.275, 0.276, 0.274, 0.279, 0.272]}
+  },
+  "kernel_us": {
+    "dcp-t128-b1": {"duration": 123.883, "aic_mte2": 27.594},
+    "ltp-t32-b1": {"duration": 165.74, "aic_mte2": 60.786}
+  },
+  "correctness": "dcp-t1, dcp-t128 and ltp-t32 passed, including the 576-wide partial panel",
+  "decision": "rejected",
+  "note": "Pre-registered falsifier hit: LTP MTE2 stayed at 60 us. End-to-end LTP median was 0.278 versus 0.298, but the kernel duration did not drop."
+}

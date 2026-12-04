@@ -1,0 +1,13 @@
+{
+  "method": "torch.npu.Event around run, alternate baseline then fused, median of 8",
+  "dcp-t128-b1": {
+    "baseline_us": 10599.25,
+    "fused_us": 7937.0,
+    "ratio": 0.749
+  },
+  "ltp-t32-b1": {
+    "baseline_us": 11625.35,
+    "fused_us": 8869.42,
+    "ratio": 0.763
+  }
+}

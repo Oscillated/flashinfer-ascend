@@ -1,0 +1,26 @@
+{
+  "round": 10,
+  "axis": "one UB-resident SIMD pack per row",
+  "before_mean_ms": 0.438,
+  "performance": {
+    "candidate": {
+      "mean_ms": 0.407
+    }
+  },
+  "anchors_ms": {
+    "dcp-t128-b1": {
+      "median_ms": 0.375,
+      "std_ms": 0.006,
+      "samples_ms": [0.387, 0.375, 0.373, 0.37, 0.378]
+    },
+    "ltp-t32-b1": {
+      "median_ms": 0.438,
+      "std_ms": 0.014,
+      "samples_ms": [0.468, 0.446, 0.442, 0.433, 0.46, 0.434, 0.426, 0.428]
+    }
+  },
+  "correctness": "38/38. dcp-t1 query_norm is 1536/1536 bytes against the quantized FP32 row. The first whole-row attempt read the row before the SIMT store was visible and wrote byte 127; a pipe barrier before the copy fixed it.",
+  "kernel_sha256": "1bd984fb1f4ce8b2b7ad1d4c8cc452c97039f221acf0f79276693fc52044582d",
+  "decision": "adopted",
+  "improvement": 0.071
+}

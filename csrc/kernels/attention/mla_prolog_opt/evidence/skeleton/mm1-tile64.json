@@ -1,0 +1,92 @@
+{
+  "gemm": "MM1",
+  "source": "dcp-t256-b1",
+  "dtype": "bf16",
+  "shape": {
+    "M": 256,
+    "N": 1536,
+    "K": 7168
+  },
+  "k_raw": 7168,
+  "k_pad": 7168,
+  "k_phase_padded": false,
+  "layout_a": "row",
+  "device": "npu:0",
+  "limits": {
+    "source": "device",
+    "cube_core_num": 32,
+    "vector_core_num": 64,
+    "l1_bytes": 524288,
+    "l0a_bytes": 65536,
+    "l0b_bytes": 65536,
+    "l0c_bytes": 262144,
+    "ub_bytes": 262144,
+    "l2_bytes": 134217728,
+    "device": "npu:0",
+    "soc": "Ascend950DT_9582",
+    "cann": "2.9.0.post9"
+  },
+  "calibration": {
+    "key": "Ascend950DT_9582|2.9.0.post9|bf16|64/64/128/32",
+    "hit": false,
+    "peak_tflops": 400.0,
+    "bw_mte1_tbs": 2.85,
+    "bw_mte2_tbs": 2.85,
+    "bw_fix_tbs": 2.0
+  },
+  "tile": {
+    "bm": 64,
+    "bn": 64,
+    "bk": 128,
+    "sk": 32,
+    "sm": 4,
+    "sn": 8
+  },
+  "nm": 4,
+  "nn": 24,
+  "nk": 56,
+  "a_reread": 24,
+  "b_reread": 4,
+  "nominal_GB": 0.176,
+  "ideal_GB": 0.026,
+  "nominal_ms": 0.062,
+  "pred_ms": 0.062,
+  "pred_ratio": 4.133,
+  "pred_breakdown": {
+    "pred_mac_ms": 0.014,
+    "pred_mte1_ms": 0.062,
+    "pred_mte2_ms": 0.062,
+    "pred_fix_ms": 0.0
+  },
+  "compile_s": 0.52,
+  "blocks": 32,
+  "allclose": true,
+  "bitwise_equal_frac": 0.9996465444564819,
+  "gemm_ms": 0.08139800280332565,
+  "all_ms": [
+    0.0653270035982132,
+    0.08139800280332565,
+    0.7659159898757935
+  ],
+  "torch_mm_ms": 0.03476199880242348,
+  "ratio": 2.342,
+  "tflops": 69.3,
+  "csv": "evidence/skeleton/MM1/profile/rack08os6_1317388_20261202174924820_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+  "hint_hit": true,
+  "matched_rows": 1,
+  "round_rows": 1,
+  "duration_us": 47.442,
+  "mac_ratio": 0.681,
+  "mte1_ratio": 0.534,
+  "mte2_ratio": 0.965,
+  "fix_ratio": 0.011,
+  "kernel_csv": "evidence/skeleton/MM1/profile/rack08os6_1317388_20261202174924820_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+  "mac_plus_mte2": 1.646,
+  "calibration_measured": {
+    "map": "64/64/128/32",
+    "source": "measured",
+    "bw_mte2_tbs": 3.848
+  },
+  "decision": "failed (time)",
+  "decision_note": "需按 SKILL 写明豁免理由后再改 passed (waived)"
+}

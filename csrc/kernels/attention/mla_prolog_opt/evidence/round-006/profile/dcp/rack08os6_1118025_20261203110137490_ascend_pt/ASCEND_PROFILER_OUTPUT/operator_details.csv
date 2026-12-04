@@ -1,0 +1,19 @@
+Name,Input Shapes,Call Stack,Host Self Duration(us),Host Total Duration(us),Device Self Duration(us),Device Total Duration(us),Device Self Duration With AICore(us),Device Total Duration With AICore(us)
+aten::empty,,,5.28,9.89,0,0,0,0
+empty_tensor,,,4.61,4.61,0,0,0,0
+aten::view,,,4.2,4.2,0,0,0,0
+aten::view,,,1.13,1.13,0,0,0,0
+aten::reshape,,,0.45,1.58,0,0,0,0
+aten::view,,,1.13,1.13,0,0,0,0
+aten::empty,,,2.62,2.62,0,0,0,0
+aten::to,,,0.45,0.45,0,0,0,0
+aten::lift_fresh,,,1.74,1.74,0,0,0,0
+aten::detach_,,,0.99,1.57,0,0,0,0
+detach_,,,0.58,0.58,0,0,0,0
+aten::copy_,,,43.23,43.23,0,0,0,0
+aten::copy_,,,16.51,22.86,0,1.195,0,0
+aclnnInplaceCopy,,,6.35,6.35,1.195,1.195,0,0
+aten::view,,,3.28,3.28,0,0,0,0
+aten::view,,,0.75,0.75,0,0,0,0
+aten::view,,,0.76,0.76,0,0,0,0
+aten::view,,,2.71,2.71,0,0,0,0

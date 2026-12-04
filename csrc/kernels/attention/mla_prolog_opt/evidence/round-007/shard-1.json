@@ -1,0 +1,58 @@
+{
+  "offset": 10,
+  "limit": 10,
+  "passed": 10,
+  "failed": 0,
+  "results": [
+    {
+      "uuid": "ltp-t1-b1",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=4 | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=1.024e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "ltp-t1-b24",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=6.519e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "ltp-t32-b1",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=4 | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=64 ok=True; scale matched=1.000000 max=9.313e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "ltp-t32-b24",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=8 | query_rope: empty | kv_cache: kv matched=1.000000 max=4 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=1.024e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "ltp-t96-b1",
+      "status": "passed",
+      "detail": "query: matched=0.999861 max=16 | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=4 ok=True; scale matched=1.000000 max=2.049e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=0.999993 max=16 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "ltp-t96-b24",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=16 | query_rope: empty | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=4 ok=True; scale matched=1.000000 max=1.397e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0.5 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-t7",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=0.03125 | query_rope: matched=1.000000 max=0.003906 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=5.588e-09 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-t16",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=2 | query_rope: matched=1.000000 max=0.25 | kv_cache: kv matched=1.000000 max=0 ok=True; kr matched=1.000000 max=0 ok=True; scale matched=1.000000 max=1.024e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-t127",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=4 | query_rope: matched=1.000000 max=2 | kv_cache: kv matched=1.000000 max=2 ok=True; kr matched=1.000000 max=4 ok=True; scale matched=1.000000 max=1.49e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0.0625 | dequant_scale_q_norm: matched=1.000000 max=0"
+    },
+    {
+      "uuid": "gen-t129",
+      "status": "passed",
+      "detail": "query: matched=1.000000 max=4 | query_rope: matched=1.000000 max=8 | kv_cache: kv matched=1.000000 max=0.03125 ok=True; kr matched=1.000000 max=64 ok=True; scale matched=1.000000 max=1.583e-08 ok=True | kr_cache: empty | dequant_scale_q_nope: empty | query_norm: matched=1.000000 max=0.25 | dequant_scale_q_norm: matched=1.000000 max=0"
+    }
+  ]
+}

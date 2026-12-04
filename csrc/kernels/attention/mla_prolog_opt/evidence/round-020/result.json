@@ -1,0 +1,17 @@
+{
+  "round": 20,
+  "axis": "fixpipe MM3 straight to BF16 so MM4 overlaps RoPE",
+  "before_mean_ms": 0.276,
+  "performance": {"candidate": {"mean_ms": 0.276}},
+  "anchors_ms": {
+    "dcp-t128-b1": {"median_ms": 0.254, "std_ms": 0.03, "samples_ms": [0.267, 0.284, 0.253, 0.342, 0.254, 0.253, 0.251, 0.244]},
+    "ltp-t32-b1": {"median_ms": 0.298, "std_ms": 0.005, "samples_ms": [0.308, 0.31, 0.298, 0.301, 0.298, 0.299, 0.298, 0.298]}
+  },
+  "kernel_us": {
+    "dcp-t128-b1": {"duration": 127.557, "aic_mte2": 27.619, "aic_mac": 8.423, "aiv_vec": 23.69},
+    "ltp-t32-b1": {"duration": 161.703, "aic_mte2": 60.09, "aic_mac": 11.571, "aic_fixpipe": 19.713, "aiv_vec": 20.776}
+  },
+  "correctness": "38/38. A row barrier is required before the next token reuses the BF16 UB row.",
+  "decision": "adopted",
+  "note": "End-to-end medians are tied at 0.254/0.298 ms. Kernel task time dropped from 137/181 us to 128/162 us, which is the 43 us comparison."
+}

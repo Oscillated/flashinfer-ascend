@@ -1,0 +1,17 @@
+{
+  "round": 23,
+  "axis": "MX mmad K=256, matching CANN baseK for FP8",
+  "before_mean_ms": 0.276,
+  "performance": {"candidate": {"mean_ms": 0.242}},
+  "anchors_ms": {
+    "dcp-t128-b1": {"median_ms": 0.224, "std_ms": 0.016, "samples_ms": [0.235, 0.266, 0.227, 0.225, 0.223, 0.223, 0.214, 0.212]},
+    "ltp-t32-b1": {"median_ms": 0.26, "std_ms": 0.009, "samples_ms": [0.283, 0.269, 0.262, 0.258, 0.257, 0.257, 0.256, 0.269]}
+  },
+  "kernel_us": {
+    "dcp-t128-b1": {"duration": 95.159, "aic_mte2": 17.998, "aic_mte1": 4.399, "aic_mac": 7.512},
+    "ltp-t32-b1": {"duration": 122.981, "aic_mte2": 41.122, "aic_mte1": 9.757, "aic_mac": 9.478}
+  },
+  "correctness": "38/38",
+  "decision": "adopted",
+  "source": "arch35 MmCqParamInit baseK=256 for 1-byte FP8. One mmad consumes the whole 256-K tile; no L1 sub-slice."
+}
