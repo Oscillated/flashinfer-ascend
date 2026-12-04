@@ -6,4 +6,6 @@ The public entry is `src/mla_prolog.py::run`. Pass `weight_layout=1` for the pro
 
 `query_layout=0` returns separate BF16 query-nope and query-rope tensors. `query_layout=1` writes the 576-wide merged output in the MIX launch. The kernel writes the 656-byte cache records at the supplied indices and leaves negative indices untouched.
 
+Eligible short-token inputs with 96 heads use head-local query up-projection, absorption and RoPE.
+
 The source SHA-256 is in `solution.json`. The standalone delivery, validation scripts and benchmark results are documented in `MlaProlog_perf_opt/README.md` in the parent project.
