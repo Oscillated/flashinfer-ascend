@@ -1,80 +1,77 @@
 # mla_prolog_opt
 
-Ascend 950 CATLASS Python implementation of MLA Prolog for the profiled MXFP8 scene (`weight_quant_mode=3`, packed 656-byte KV cache).
+面向 Ascend 950 的 CATLASS Python MLA Prolog 算子，适用于 MXFP8 权重量化场景（`weight_quant_mode=3`）。KV 缓存采用每条 656 字节的打包格式。
 
-The public entry is `src/mla_prolog.py::run`. Pass `weight_layout=1` for the profiled format 29 weights or a contiguous four-dimensional packed carrier. The three MXFP8 weights use ND E8M0 scale tensors.
+入口为 `src/mla_prolog.py::run`。`weight_layout=1` 接收格式 29 的 NZ 权重或连续的四维打包张量，三路 MXFP8 权重使用 ND 布局的 E8M0 scale。`query_layout=0` 分别输出末维为 512 和 64 的 BF16 Query NoPE 和 RoPE。`query_layout=1` 直接输出末维为 576 的合并张量。算子原地更新指定的 KV 缓存槽位，跳过负索引。
 
-`query_layout=0` returns separate BF16 query-nope and query-rope tensors. `query_layout=1` writes the 576-wide merged output in the MIX launch. The kernel writes the 656-byte cache records at the supplied indices and leaves negative indices untouched.
+## 实现方案
 
-## Kernel implementation
+1. **输入投影**。Cube 将 MXFP8 输入投影为 Cq 和 Ckv/Kr 两路，按形状选择 Split-K。AIV 在归一化时合并 FP32 部分和。GM 到 L1 的分块与 L0 的 MMA 分块分别选择，使一次搬运可供多步 MMA 使用。
+2. **Query 归一化与上投影**。AIV 对 Cq 执行 RMSNorm，按每组 32 个通道量化为 E4M3 和 E8M0 scale。Cube 执行上投影得到 Qc/Qr。符合条件的短序列在 L1 中跨 head 复用量化后的 Query。单个 M256 的 LTP 行块在两个 L1 激活和 scale 缓冲区的后半部保留前两个 K256 分块，供同一 Cube 上的后续两个 head 复用。
+3. **Query 输出**。Cube 将 BF16 Qc 保留在 L1，与 `weight_uk` 执行吸收计算，并通过逐 head 事件让 AIV 并行处理 Qr 的 RoPE。DCP 按 T 选择 M16 到 M128 的行分块。短 LTP 使用一个 Cube 配一个 AIV，长 LTP 使用 M256 行块，并交替使用两组 L0B/L0C 缓冲处理四个 N128 分块，使吸收计算与 Fixpipe 写回重叠。
+4. **KV 缓存输出**。AIV 归一化 Ckv，按 128 通道分组量化，对 Kr 应用 RoPE，再原地写入缓存。每条记录依次包含 512 字节 FP8 Ckv、128 字节 BF16 Kr 和 16 字节 FP32 scale。
 
-1. **Input projection.** Cube projects the MXFP8 input into the Cq and the packed Ckv/Kr streams. It schedules both projections across the grid and uses Split-K for eligible shapes. AIV merges the FP32 partial sums during normalization. L1 staging and L0 MMA tiles are selected separately, so a larger GM transfer can feed multiple MMA steps.
-2. **Query normalization and up-projection.** AIV applies RMSNorm to Cq and quantizes groups of 32 channels to E4M3 with E8M0 scales. Cube projects the normalized query to Qc/Qr. Eligible short-token shapes reuse the quantized query in L1 across heads. In the single M256 LTP block, each Cube uses the unused halves of its two L1 activation and scale buffers to retain the first two K256 panels for its next two heads.
-3. **Query output.** Cube holds each BF16 Qc head in L1 for absorption with `weight_uk`. Head-level events let AIV rotate Qr while Cube continues absorption. DCP uses row tiles from M16 through M128. LTP uses one AIV per Cube for short sequences and M256 row tiles for long sequences. The long LTP path alternates two L0B/L0C slots over four N128 panels so absorption can overlap Fixpipe output.
-4. **Cache output.** AIV normalizes Ckv, quantizes it in 128-channel tiles, applies RoPE to Kr, and scatters 656-byte records in place. Each record contains 512 bytes of FP8 Ckv, 128 bytes of BF16 Kr and 16 bytes of FP32 scales.
+## 性能结果
 
-## Full performance matrix
+在 Ascend 950DT 上对比 CATLASS Python（DSL 2.3.0）、CANN 9.3 的 `MlaPrologV3` 和 cannbot-dsl 0.8.4 的 `quant_mla_prolog`。共 40 例，覆盖 T 至 512、B 至 64。T 为总 token 数，B 为映射分页 KV 缓存的请求数。
 
-Measurements use Ascend 950DT, CANN 9.3 `MlaPrologV3`, cannbot-dsl 0.8.4 `quant_mla_prolog`, and CATLASS DSL 2.3.0. The 40 cases include 16 original scene cases and 24 generalization cases. Each scene covers token counts up to 512 and batch sizes up to 64. T counts total token rows and B counts requests used to map paged cache indices.
+逐例使用同一物理卡、同一输入和 NZ 布局的 MXFP8 权重。耗时取输出布局对齐后 8 次设备采样的中位数，计入 DCP 下 cannbot-dsl 的输出拆分和 LTP 下 CANN 的输出合并。提升百分比按 `(对标耗时 − CATLASS Python 耗时) / 对标耗时 × 100%` 计算，正值表示耗时下降。
 
-Each row comes from a fresh three-way run with the same inputs, physical card and native NZ MXFP8 weights. Latency is the median of eight layout-aligned device samples. It includes the cannbot-dsl split for DCP or the CANN merge for LTP as needed. MBU divides compulsory bytes by the measured bandwidth roof and the device latency. MFU divides the sum of MXFP8 and BF16 work expressed in time at their respective measured roofs by the device latency. Each row uses the same card-specific roofs and logical work for all three implementations.
-
-CATLASS passed all 40 cases against the Torch reference, the original 38-case precision suite, five real-NZ layout checks and two additional M256 tail cases. The two native competitors differ from the project oracle on Query and Qnorm in this workload. Their times, MFU and MBU are reported as measured for the built-in implementations.
+MBU 先用必需读写字节量除以设备耗时得到有效带宽，再除以同卡实测带宽上限。MFU 先将 MXFP8 和 BF16 的运算量分别除以同卡实测算力，再将两项理论耗时之和除以设备耗时。CATLASS Python 在表中 40 例均通过精度检查。两套对标实现采用各自的原生接口，其 Query 和 Qnorm 与精度参考结果存在差异。
 
 ### DCP
 
-| T | B | Suite | CATLASS µs | CATLASS MFU | CATLASS MBU | CANN µs | CANN MFU | CANN MBU | cannbot-dsl µs | cannbot-dsl MFU | cannbot-dsl MBU |
-| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | Original | 16.556 | 0.28% | 38.78% | 17.376 | 0.27% | 36.95% | 25.851 | 0.18% | 24.83% |
-| 1 | 64 | Original | 17.078 | 0.28% | 37.61% | 17.863 | 0.26% | 35.95% | 25.657 | 0.18% | 25.03% |
-| 7 | 8 | Generalization | 17.358 | 1.90% | 37.25% | 18.482 | 1.78% | 34.99% | 27.196 | 1.21% | 23.78% |
-| 32 | 1 | Original | 19.294 | 7.82% | 34.46% | 21.114 | 7.15% | 31.49% | 29.462 | 5.12% | 22.57% |
-| 32 | 64 | Original | 19.444 | 7.76% | 34.12% | 21.276 | 7.09% | 31.18% | 28.770 | 5.25% | 23.06% |
-| 64 | 1 | Original | 23.840 | 12.66% | 28.83% | 25.488 | 11.84% | 26.96% | 36.437 | 8.28% | 18.86% |
-| 64 | 8 | Generalization | 23.472 | 12.86% | 29.32% | 25.945 | 11.64% | 26.52% | 35.380 | 8.53% | 19.45% |
-| 64 | 64 | Original | 24.111 | 12.51% | 28.53% | 25.410 | 11.87% | 27.08% | 36.370 | 8.30% | 18.92% |
-| 128 | 1 | Original | 30.023 | 20.08% | 24.48% | 36.020 | 16.74% | 20.40% | 39.863 | 15.13% | 18.44% |
-| 128 | 16 | Generalization | 30.776 | 19.62% | 23.83% | 36.141 | 16.70% | 20.29% | 39.561 | 15.26% | 18.54% |
-| 128 | 64 | Original | 30.166 | 20.02% | 24.36% | 35.846 | 16.84% | 20.50% | 39.683 | 15.22% | 18.52% |
-| 129 | 7 | Generalization | 35.249 | 17.26% | 20.84% | 47.196 | 12.89% | 15.56% | 45.877 | 13.26% | 16.01% |
-| 256 | 1 | Original | 43.523 | 27.74% | 18.99% | 65.903 | 18.32% | 12.54% | 48.047 | 25.13% | 17.21% |
-| 256 | 32 | Generalization | 44.129 | 27.35% | 18.77% | 65.707 | 18.37% | 12.60% | 48.447 | 24.91% | 17.09% |
-| 256 | 64 | Original | 44.094 | 27.38% | 18.76% | 65.317 | 18.48% | 12.66% | 48.316 | 24.99% | 17.12% |
-| 511 | 63 | Generalization | 73.642 | 32.69% | 13.78% | 125.535 | 19.18% | 8.08% | 75.218 | 32.00% | 13.49% |
-| 512 | 1 | Generalization | 73.644 | 32.80% | 13.79% | 125.203 | 19.29% | 8.11% | 75.272 | 32.09% | 13.49% |
-| 512 | 64 | Generalization | 73.786 | 32.73% | 13.73% | 125.939 | 19.18% | 8.04% | 75.410 | 32.02% | 13.44% |
+| T | B | CATLASS Python 耗时（µs） | CATLASS Python MFU | CATLASS Python MBU | CANN 耗时（µs） | 相对 CANN 提升 | cannbot-dsl 耗时（µs） | 相对 cannbot-dsl 提升 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 16.556 | 0.28% | 38.78% | 17.376 | 4.72% | 25.851 | 35.96% |
+| 1 | 64 | 17.078 | 0.28% | 37.61% | 17.863 | 4.39% | 25.657 | 33.44% |
+| 7 | 8 | 17.358 | 1.90% | 37.25% | 18.482 | 6.08% | 27.196 | 36.17% |
+| 32 | 1 | 19.294 | 7.82% | 34.46% | 21.114 | 8.62% | 29.462 | 34.51% |
+| 32 | 64 | 19.444 | 7.76% | 34.12% | 21.276 | 8.61% | 28.770 | 32.42% |
+| 64 | 1 | 23.840 | 12.66% | 28.83% | 25.488 | 6.47% | 36.437 | 34.57% |
+| 64 | 8 | 23.472 | 12.86% | 29.32% | 25.945 | 9.53% | 35.380 | 33.66% |
+| 64 | 64 | 24.111 | 12.51% | 28.53% | 25.410 | 5.11% | 36.370 | 33.70% |
+| 128 | 1 | 30.023 | 20.08% | 24.48% | 36.020 | 16.65% | 39.863 | 24.68% |
+| 128 | 16 | 30.776 | 19.62% | 23.83% | 36.141 | 14.84% | 39.561 | 22.21% |
+| 128 | 64 | 30.166 | 20.02% | 24.36% | 35.846 | 15.85% | 39.683 | 23.98% |
+| 129 | 7 | 35.249 | 17.26% | 20.84% | 47.196 | 25.31% | 45.877 | 23.17% |
+| 256 | 1 | 43.523 | 27.74% | 18.99% | 65.903 | 33.96% | 48.047 | 9.41% |
+| 256 | 32 | 44.129 | 27.35% | 18.77% | 65.707 | 32.84% | 48.447 | 8.91% |
+| 256 | 64 | 44.094 | 27.38% | 18.76% | 65.317 | 32.49% | 48.316 | 8.74% |
+| 511 | 63 | 73.642 | 32.69% | 13.78% | 125.535 | 41.34% | 75.218 | 2.10% |
+| 512 | 1 | 73.644 | 32.80% | 13.79% | 125.203 | 41.18% | 75.272 | 2.16% |
+| 512 | 64 | 73.786 | 32.73% | 13.73% | 125.939 | 41.41% | 75.410 | 2.15% |
 
 ### LTP
 
-| T | B | Suite | CATLASS µs | CATLASS MFU | CATLASS MBU | CANN µs | CANN MFU | CANN MBU | cannbot-dsl µs | cannbot-dsl MFU | cannbot-dsl MBU |
-| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | Original | 26.469 | 0.49% | 66.87% | 27.698 | 0.47% | 63.90% | 31.036 | 0.42% | 57.03% |
-| 1 | 24 | Original | 26.095 | 0.50% | 67.85% | 27.989 | 0.47% | 63.26% | 30.431 | 0.43% | 58.18% |
-| 1 | 64 | Generalization | 25.395 | 0.51% | 69.62% | 27.752 | 0.47% | 63.70% | 30.813 | 0.42% | 57.38% |
-| 32 | 1 | Original | 28.332 | 14.73% | 66.55% | 34.572 | 12.07% | 54.54% | 33.717 | 12.38% | 55.92% |
-| 32 | 8 | Generalization | 29.289 | 14.25% | 64.35% | 33.756 | 12.36% | 55.84% | 33.882 | 12.31% | 55.63% |
-| 32 | 24 | Original | 29.102 | 14.34% | 64.65% | 34.219 | 12.20% | 54.98% | 33.689 | 12.39% | 55.85% |
-| 32 | 64 | Generalization | 28.624 | 14.57% | 65.87% | 33.782 | 12.34% | 55.82% | 33.837 | 12.32% | 55.73% |
-| 33 | 7 | Generalization | 31.785 | 13.54% | 59.44% | 36.162 | 11.90% | 52.24% | 36.658 | 11.74% | 51.53% |
-| 64 | 1 | Generalization | 36.184 | 23.07% | 55.27% | 41.975 | 19.89% | 47.65% | 40.849 | 20.44% | 48.96% |
-| 64 | 16 | Generalization | 36.472 | 22.88% | 54.87% | 42.379 | 19.69% | 47.22% | 38.526 | 21.66% | 51.95% |
-| 64 | 64 | Generalization | 36.310 | 22.98% | 55.18% | 42.222 | 19.76% | 47.45% | 38.388 | 21.74% | 52.19% |
-| 96 | 1 | Original | 44.969 | 27.84% | 47.14% | 57.951 | 21.60% | 36.58% | 49.931 | 25.07% | 42.45% |
-| 96 | 24 | Original | 44.727 | 27.98% | 47.45% | 54.401 | 23.01% | 39.01% | 48.667 | 25.72% | 43.61% |
-| 96 | 64 | Generalization | 44.687 | 28.02% | 47.44% | 54.088 | 23.15% | 39.19% | 50.014 | 25.03% | 42.38% |
-| 127 | 24 | Generalization | 49.886 | 33.17% | 44.86% | 64.984 | 25.47% | 34.44% | 52.246 | 31.67% | 42.83% |
-| 128 | 1 | Generalization | 50.388 | 33.14% | 44.49% | 63.578 | 26.26% | 35.26% | 52.610 | 31.74% | 42.61% |
-| 128 | 32 | Generalization | 50.061 | 33.35% | 44.68% | 64.895 | 25.73% | 34.47% | 51.593 | 32.36% | 43.36% |
-| 128 | 64 | Generalization | 49.892 | 33.46% | 44.86% | 63.127 | 26.44% | 35.46% | 54.739 | 30.49% | 40.89% |
-| 256 | 16 | Generalization | 73.340 | 45.51% | 37.03% | 120.213 | 27.77% | 22.59% | 74.638 | 44.72% | 36.38% |
-| 511 | 63 | Generalization | 140.525 | 47.38% | 26.06% | 242.577 | 27.45% | 15.10% | 146.248 | 45.53% | 25.04% |
-| 512 | 1 | Generalization | 140.671 | 47.48% | 26.06% | 244.803 | 27.28% | 14.97% | 146.684 | 45.54% | 24.99% |
-| 512 | 64 | Generalization | 140.738 | 47.45% | 25.99% | 240.659 | 27.75% | 15.20% | 146.003 | 45.74% | 25.05% |
+| T | B | CATLASS Python 耗时（µs） | CATLASS Python MFU | CATLASS Python MBU | CANN 耗时（µs） | 相对 CANN 提升 | cannbot-dsl 耗时（µs） | 相对 cannbot-dsl 提升 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 26.469 | 0.49% | 66.87% | 27.698 | 4.44% | 31.036 | 14.72% |
+| 1 | 24 | 26.095 | 0.50% | 67.85% | 27.989 | 6.77% | 30.431 | 14.25% |
+| 1 | 64 | 25.395 | 0.51% | 69.62% | 27.752 | 8.49% | 30.813 | 17.58% |
+| 32 | 1 | 28.332 | 14.73% | 66.55% | 34.572 | 18.05% | 33.717 | 15.97% |
+| 32 | 8 | 29.289 | 14.25% | 64.35% | 33.756 | 13.23% | 33.882 | 13.56% |
+| 32 | 24 | 29.102 | 14.34% | 64.65% | 34.219 | 14.95% | 33.689 | 13.62% |
+| 32 | 64 | 28.624 | 14.57% | 65.87% | 33.782 | 15.27% | 33.837 | 15.40% |
+| 33 | 7 | 31.785 | 13.54% | 59.44% | 36.162 | 12.10% | 36.658 | 13.29% |
+| 64 | 1 | 36.184 | 23.07% | 55.27% | 41.975 | 13.80% | 40.849 | 11.42% |
+| 64 | 16 | 36.472 | 22.88% | 54.87% | 42.379 | 13.94% | 38.526 | 5.33% |
+| 64 | 64 | 36.310 | 22.98% | 55.18% | 42.222 | 14.00% | 38.388 | 5.41% |
+| 96 | 1 | 44.969 | 27.84% | 47.14% | 57.951 | 22.40% | 49.931 | 9.94% |
+| 96 | 24 | 44.727 | 27.98% | 47.45% | 54.401 | 17.78% | 48.667 | 8.10% |
+| 96 | 64 | 44.687 | 28.02% | 47.44% | 54.088 | 17.38% | 50.014 | 10.65% |
+| 127 | 24 | 49.886 | 33.17% | 44.86% | 64.984 | 23.23% | 52.246 | 4.52% |
+| 128 | 1 | 50.388 | 33.14% | 44.49% | 63.578 | 20.75% | 52.610 | 4.22% |
+| 128 | 32 | 50.061 | 33.35% | 44.68% | 64.895 | 22.86% | 51.593 | 2.97% |
+| 128 | 64 | 49.892 | 33.46% | 44.86% | 63.127 | 20.97% | 54.739 | 8.86% |
+| 256 | 16 | 73.340 | 45.51% | 37.03% | 120.213 | 38.99% | 74.638 | 1.74% |
+| 511 | 63 | 140.525 | 47.38% | 26.06% | 242.577 | 42.07% | 146.248 | 3.91% |
+| 512 | 1 | 140.671 | 47.48% | 26.06% | 244.803 | 42.54% | 146.684 | 4.10% |
+| 512 | 64 | 140.738 | 47.45% | 25.99% | 240.659 | 41.52% | 146.003 | 3.61% |
 
-CATLASS led both competitors on all 18 DCP and 22 LTP layout-aligned medians. For LTP T256/B16, the matrix measured CATLASS at 73.340 µs, CANN at 120.213 µs and cannbot-dsl at 74.638 µs. Two independent repeats on cards 3 and 5 retained a 0.922 µs and 1.739 µs lead over cannbot-dsl, respectively.
+## 性能测试流程
 
-CATLASS led both competitors on 24/40 raw kernel medians and 9/40 synchronized end-to-end medians. Peak CATLASS MBU/MFU over the matrix was 38.8%/32.8% for DCP and 69.6%/47.5% for LTP. The 80% utilization goal remains open.
-
-## Reproduction
-
-The packaged source digest is recorded in [`solution.json`](solution.json). The benchmark scripts, frozen workload, raw measurements and precision results are in the parent project's `MlaProlog_perf_opt` directory. See `results/generalization-950/followup/README.md` there for the experiment log, exact-source verification and matrix commands.
+1. 准备 Ascend 950 设备及匹配的 CANN、PyTorch、torch_npu 和 CATLASS Python 环境，加载交付入口。源码摘要见 [`solution.json`](solution.json)。
+2. 按表中的 T、B 构造输入。DCP 使用 12 个 head 和分开输出，LTP 使用 96 个 head 和合并输出。固定随机种子、输入精度、权重布局与缓存索引。同一用例对各实现使用相同输入，并保留独立的 KV 缓存供原地更新。
+3. 先与参考实现比较 Query、量化 scale 和 KV 缓存，核对输出形状与未写入的缓存槽位。完成编译、输入布局准备和预热后，在同一张卡上采集至少 8 次有效的设备调用时延，使用中位数汇总。如果对标实现需要拆分或合并 Query，将对应的设备操作计入耗时。
+4. 在同一设备上测量可达内存带宽和 MXFP8、BF16 算力，按相同口径计算 MFU、MBU 及相对提升。若同时采集端到端耗时，应在关闭 profiler 时单独测量同步调用。
