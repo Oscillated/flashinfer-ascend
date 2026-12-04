@@ -1,2 +1,0 @@
-Device_id,OP Type,Core Type,Count,Total Time(us),Min Time(us),Avg Time(us),Max Time(us),Ratio(%)
-0,mla_prolog_kernel,MIX_AIC,1,108.774,108.774,108.774,108.774,100

@@ -1,2 +1,0 @@
-Device_id,kernel_name,kernel_type,stream_id,task_id,task_time(us),task_start(us),task_stop(us)
-0,gemm_pipelined,AI_CORE,950,39,47.442,1796204965105192.895	,1796204965105240.337	

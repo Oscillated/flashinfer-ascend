@@ -1,2 +1,0 @@
-Device_id,OP Type,Core Type,Count,Total Time(us),Min Time(us),Avg Time(us),Max Time(us),Ratio(%)
-0,gemm_pipelined,AI_CORE,1,47.442,47.442,47.442,47.442,100
