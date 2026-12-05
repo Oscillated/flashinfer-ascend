@@ -288,13 +288,13 @@ def _wait_head(event, c1v1):
 
 
 @tla.jit
-def _prefetch_first_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m):
+def _prefetch_first_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m, head_dim=128):
     # The final MX K tile uses the other L1 slot.
     k = 128 if wide_m else 64
     n = 256 if wide_m else 512
     shape = tla.make_shape(k, n)
     src = tla.make_tensor(
-        weight.ptr + head * 128 * 512,
+        weight.ptr + head * head_dim * 512,
         tla.make_layout(shape, tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
     )
     dst = tla.make_tensor(l1, tla.make_layout_with_tag((k, n), tla.BFloat16, tla.arch.zN))
@@ -350,7 +350,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
         if first < blocks:
             tla.copy(full_a, gm_a)
             tla.copy(full_sa, gm_sa)
-    early_absorb = (k_tiles == 6) if tla.const_expr(chain is not None and (c1v1 or tile_m >= 128)) else False
+    early_absorb = (k_tiles == (8 if tile_n == 256 else 6)) if tla.const_expr(chain is not None and (c1v1 or tile_m >= 128)) else False
     for block in tla.range(first, blocks, cores):
         if tla.const_expr(chain is not None):
             retire = chain[-1]
@@ -369,6 +369,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                 else:
                     _wait_head(released[2], False)
         block_col = block % grid_n
+        first_in_row = (block_col < cores) if tla.const_expr(cache_first_panels) else True
         if tla.const_expr(split_k):
             block_row = (block % grid_size) // grid_n
             part = block // grid_size
@@ -384,7 +385,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
         tla.set_flag(l1_1)
         tla.set_flag(l0_avail)
         _mx_stage_load(
-            gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, first_k, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, block == first
+            gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, first_k, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row
         )
         for local_k in tla.range(0, k_tiles, 1):
             kk = first_k + local_k
@@ -392,7 +393,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             if local_k % 2 == 0:
                 if local_k + 1 < k_tiles:
                     _mx_stage_load(
-                        gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, block_row, block_col, nxt, sk, ab1, l1_1, resident_a, tile_k, tile_n, tile_m, cache_first_panels, block == first
+                        gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, block_row, block_col, nxt, sk, ab1, l1_1, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row
                     )
                 _mx_stage_math(
                     gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc,
@@ -401,11 +402,11 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             else:
                 if local_k + 1 < k_tiles:
                     _mx_stage_load(
-                        gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, nxt, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, block == first
+                        gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, nxt, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row
                     )
                 if tla.const_expr(chain is not None and (c1v1 or tile_m >= 128)):
                     if early_absorb and local_k == k_tiles - 1:
-                        _prefetch_first_absorb_weight(chain[0], chain[3], block_col, l1_0, chain[7][0], tile_m == 256)
+                        _prefetch_first_absorb_weight(chain[0], chain[3], block_col, l1_0, chain[7][0], tile_m == 256, tile_n - _KR)
                 _mx_stage_math(
                     gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, acc,
                     block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels,
@@ -421,10 +422,11 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             # consume each head independently without a grid-wide join.
             query_weight, query, a1, b1, b1_next, a0, b0, bf_flags, ready, mad_done, fix_done, b_next_ready, retire = chain
             m = gm_c_t.origin_shape[0]
-            qc = tla.make_tensor(a1, tla.make_layout_with_tag((m, 128), tla.BFloat16, tla.arch.zN))
-            qc_acc = tla.get_tile(acc, tla.make_coord(0, 0), tla.make_shape(m, 128))
-            qr_acc = tla.get_tile(acc, tla.make_coord(0, 128), tla.make_shape(m, _KR))
-            qr_gm = tla.get_tile(gm_c_t, tla.make_coord(0, 128), tla.make_shape(m, _KR))
+            head_dim = tile_n - _KR
+            qc = tla.make_tensor(a1, tla.make_layout_with_tag((m, head_dim), tla.BFloat16, tla.arch.zN))
+            qc_acc = tla.get_tile(acc, tla.make_coord(0, 0), tla.make_shape(m, head_dim))
+            qr_acc = tla.get_tile(acc, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
+            qr_gm = tla.get_tile(gm_c_t, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
             tla.set_flag(mad_done)
             tla.wait_flag(mad_done)
             tla.copy(qr_gm, qr_acc)
@@ -449,7 +451,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             else:
                 _absorb_qc(
                     qc, query_weight, query, b1, b1_next, a0, b0, l0c, bf_flags,
-                    block_col, fix_done, b_next_ready, grid_n, block_row * tile_m, retire, more_heads, early_absorb,
+                    block_col, fix_done, b_next_ready, grid_n, block_row * tile_m, retire, more_heads, early_absorb, head_dim,
                 )
             if not more_heads:
                 tla.pipe_barrier(tla.pipes.ALL)
@@ -457,13 +459,13 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
 
 
 @tla.jit
-def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, first_preloaded):
-    """Absorb one 128-wide Qc head. Two 64-wide K panels share L0B."""
-    b_ready, l0_ready, _, l0_free = flags
+def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, first_preloaded, head_dim):
+    """Absorb a Qc head, reusing L0B for its 64-wide K panels."""
+    b_ready, l0_ready, first_b_free, l0_free = flags
     rows = qc.origin_shape[0]
     gt = tla.make_tensor(
-        weight.ptr + head * 128 * 512,
-        tla.make_layout(tla.make_shape(128, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
+        weight.ptr + head * head_dim * 512,
+        tla.make_layout(tla.make_shape(head_dim, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
     )
     out = tla.make_tensor(
         query.ptr + row_start * query.origin_shape[1] + head * (query.origin_shape[1] // heads),
@@ -484,6 +486,11 @@ def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_rea
     tla.copy(l0_q, tla.get_tile(qc, tla.make_coord(0, 0), tla.make_shape(rows, 64)))
     tla.wait_flag(b_ready)
     tla.copy(l0_w, first_b)
+    if tla.const_expr(head_dim == 192):
+        tla.set_flag(first_b_free)
+        tla.wait_flag(first_b_free)
+        tla.copy(first_b, tla.get_tile(gt, tla.make_coord(128, 0), tla.make_shape(64, 512)))
+        tla.set_flag(b_ready)
     tla.set_flag(l0_ready)
     tla.wait_flag(l0_ready)
     tla.mmad(acc, l0_q, l0_w, init_c=True, unit_flag=0b10)
@@ -492,6 +499,15 @@ def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_rea
     tla.copy(l0_q, tla.get_tile(qc, tla.make_coord(0, 64), tla.make_shape(rows, 64)))
     tla.wait_flag(b_next_ready)
     tla.copy(l0_w, second_b)
+    if tla.const_expr(head_dim == 192):
+        tla.set_flag(l0_ready)
+        tla.wait_flag(l0_ready)
+        tla.mmad(acc, l0_q, l0_w, init_c=False, unit_flag=0b10)
+        tla.set_flag(l0_free)
+        tla.wait_flag(l0_free)
+        tla.copy(l0_q, tla.get_tile(qc, tla.make_coord(0, 128), tla.make_shape(rows, 64)))
+        tla.wait_flag(b_ready)
+        tla.copy(l0_w, first_b)
     if more_heads:
         tla.set_flag(retire[0])
     tla.set_flag(l0_ready)
@@ -1011,7 +1027,7 @@ def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
 
 
 @tla.jit
-def _rotate_owned_head(mm3, sin, cos, query_rope, ub_fp, ub_trig, head, vectors, heads=96, row0=0, tile_rows=None, trig_rows=32):
+def _rotate_owned_head(mm3, sin, cos, query_rope, ub_fp, ub_trig, head, vectors, heads=96, row0=0, tile_rows=None, trig_rows=32, head_dim=128):
     """Rotate one produced head, with each AIV owning half the token rows."""
     rows, width = mm3.origin_shape
     if tla.const_expr(tile_rows is not None):
@@ -1031,7 +1047,7 @@ def _rotate_owned_head(mm3, sin, cos, query_rope, ub_fp, ub_trig, head, vectors,
         sin_ub = tla.make_tensor(ub_trig.ptr, tla.make_layout(shape, stride))
         cos_ub = tla.make_tensor(ub_trig.ptr + trig_rows * _KR, tla.make_layout(shape, stride))
         src = tla.make_tensor(
-            mm3.ptr + first * width + head * 192 + 128,
+            mm3.ptr + first * width + head * (head_dim + _KR) + head_dim,
             tla.make_layout(shape, tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
         )
         dst = tla.make_tensor(
@@ -1109,27 +1125,32 @@ def _mla_prolog_kernel(
     ltp_ring: tla.Constexpr[bool],
     cq_tile_n: tla.Constexpr[int],
     coarse_cq: tla.Constexpr[bool],
+    short_d192: tla.Constexpr[bool],
 ) -> None:
     vectors = 1 if c1v1 else 2
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
-    l1a = tla.allocate(_TM * 896 if coarse_cq else (input_m if wide_input else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
+    l1a = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(896 * _TN if coarse_cq else 512 * (192 if wide_input else _TN), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
-    l1sa = tla.allocate(_TM * 28 if coarse_cq else (input_m if wide_input else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+    l1sa = tla.allocate(_TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l1sb = tla.allocate(28 * _TN if coarse_cq else 16 * (192 if wide_input else _TN), tla.Float8E8M0, tla.AddressSpace.l1, 512)
-    l1a2 = tla.allocate(_TM * 896 if coarse_cq else (input_m if wide_input else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
+    l1a2 = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b2 = tla.allocate(896 * _TN if coarse_cq else 512 * (192 if wide_input else _TN), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
-    l1sa2 = tla.allocate(_TM * 28 if coarse_cq else (input_m if wide_input else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+    l1sa2 = tla.allocate(_TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l1sb2 = tla.allocate(28 * _TN if coarse_cq else 16 * (192 if wide_input else _TN), tla.Float8E8M0, tla.AddressSpace.l1, 512)
-    if tla.const_expr(wide_input or coarse_cq):
+    if tla.const_expr(coarse_cq and staged_heads and ltp_m <= 32):
+        small_q, small_q_scale = l1a + 64 * 1024, l1sa + 2048
+    elif tla.const_expr(coarse_cq and staged_heads and ltp_m == 64):
+        small_q, small_q_scale = l1a2, l1sa2
+    elif tla.const_expr(wide_input or coarse_cq or ltp_ring):
         small_q, small_q_scale = l1a, l1sa
     else:
         small_q = tla.allocate(64 * 2048, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
         small_q_scale = tla.allocate(64 * 64, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l0a = tla.allocate(_TM * 512, token_x.ptr.dtype, tla.AddressSpace.l0a, 1024)
     l0b = tla.allocate(512 * _TN, token_x.ptr.dtype, tla.AddressSpace.l0b, 1024)
-    l0c_rows = (128 if ltp_m == 256 else ltp_m) if staged_heads else dcp_m
+    l0c_rows = (128 if ltp_m == 256 else ltp_m) if staged_heads else (128 if dcp_m == 256 else dcp_m)
     l0c = tla.allocate(l0c_rows * 512 if l0c_rows else _TM * _TN, tla.Float32, tla.AddressSpace.l0c, 1024)
-    if tla.const_expr(wide_input or coarse_cq):
+    if tla.const_expr(wide_input or coarse_cq or ltp_ring):
         l1a_f = tla.recast_ptr(l1a, dtype=tla.BFloat16)
         l1b_f = tla.recast_ptr(l1b, dtype=tla.BFloat16)
     else:
@@ -1196,7 +1217,7 @@ def _mla_prolog_kernel(
         tla.make_layout(tla.make_shape(1, 24576), tla.make_stride(24576, 1)),
     )
     rope_trig = tla.make_tensor(
-        tla.allocate(16384 if staged_heads and ltp_m == 256 else (8192 if dcp_m == 128 or staged_heads and ltp_m >= 64 else (4096 if staged_heads or dcp_m else 128)), tla.BFloat16, tla.AddressSpace.ub, 256),
+        tla.allocate(16384 if (staged_heads and ltp_m == 256) or dcp_m == 256 else (8192 if dcp_m == 128 or staged_heads and ltp_m >= 64 else (4096 if staged_heads or dcp_m or short_d192 else 128)), tla.BFloat16, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(1, 128), tla.make_stride(128, 1)),
     )
     mx1 = (
@@ -1229,7 +1250,7 @@ def _mla_prolog_kernel(
         tla.flag("bf_l1a", tla.pipes.MTE1, tla.pipes.MTE2),
         tla.flag("bf_l0a", tla.pipes.CUBE, tla.pipes.MTE1),
     )
-    if tla.const_expr(staged_heads or dcp_m):
+    if tla.const_expr(staged_heads or dcp_m or short_d192):
         mad_done = tla.flag("up_projection_done", tla.pipes.CUBE, tla.pipes.FIX)
         fix_done = tla.flag("qc_in_l1", tla.pipes.FIX, tla.pipes.MTE1)
         b_next_ready = tla.flag("bf16_second_weight", tla.pipes.MTE2, tla.pipes.MTE1)
@@ -1243,7 +1264,7 @@ def _mla_prolog_kernel(
             tla.cross_flag("second_head_ready", mode=4 if c1v1 else 2),
             tla.cross_flag("third_head_ready", mode=4 if c1v1 else 2),
         )
-    if tla.const_expr(staged_heads and ltp_m == 256):
+    if tla.const_expr((staged_heads and ltp_m == 256) or dcp_m == 256):
         absorb_events = (
             tla.flag("absorb_panel_b0_free", tla.pipes.CUBE, tla.pipes.MTE1),
             tla.flag("absorb_panel_b1_free", tla.pipes.CUBE, tla.pipes.MTE1),
@@ -1281,7 +1302,19 @@ def _mla_prolog_kernel(
             _mx_tiles(token_x, weight_dkv, scale_x, scale_dkv, mm2, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx2, cq_tiles, False, small_q, small_q_scale, 512)
         tla.sync_all()
         tla.sync_all()
-        if tla.const_expr(staged_heads):
+        if tla.const_expr(short_d192):
+            _mx_tiles(
+                query_norm, weight_uq, scale_mx, scale_uq, mm3,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx3, 0, True, small_q, small_q_scale, 256, 256,
+                (
+                    weight_uk, query, l1a_f, tla.recast_ptr(l1b, dtype=tla.BFloat16),
+                    tla.recast_ptr(l1b2, dtype=tla.BFloat16),
+                    l0a_f, l0b_f, bf, ready, mad_done, fix_done, b_next_ready, retire,
+                ),
+                tile_m=16, c1v1=True,
+            )
+        elif tla.const_expr(staged_heads):
             _mx_tiles(
                 query_norm, weight_uq, scale_mx, scale_uq, mm3,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
@@ -1294,7 +1327,7 @@ def _mla_prolog_kernel(
                 ),
                 c1v1=c1v1, released=released, tile_m=256 if ltp_m == 256 else _TM, absorb_events=absorb_events,
                 # The fixed three heads share the first two normalized Q panels.
-                cache_first_panels=wide_input and split_cq,
+                cache_first_panels=(wide_input and split_cq) or ltp_ring,
             )
         elif tla.const_expr(dcp_m):
             _mx_tiles(
@@ -1306,7 +1339,7 @@ def _mla_prolog_kernel(
                     tla.recast_ptr(l1b2, dtype=tla.BFloat16),
                     l0a_f, l0b_f, bf, ready, mad_done, fix_done, b_next_ready, retire,
                 ),
-                tile_m=dcp_m, c1v1=c1v1,
+                tile_m=dcp_m, c1v1=c1v1, absorb_events=absorb_events,
             )
         else:
             if query_norm.origin_shape[0] <= 64 and query_norm.origin_shape[1] <= 2048 and query_norm.origin_shape[1] % 256 == 0:
@@ -1358,6 +1391,12 @@ def _mla_prolog_kernel(
                         _head_ready_vector(released[1])
                     else:
                         _head_ready_vector(released[2])
+        elif tla.const_expr(short_d192):
+            head = tla.arch.block_idx()
+            _wait_head(ready[0], True)
+            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head, 1, 64, trig_rows=8, head_dim=192)
+            _wait_head(ready[1], True)
+            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 1, 64, trig_rows=8, head_dim=192)
         elif tla.const_expr(staged_heads):
             head = tla.arch.block_idx()
             step = tla.arch.block_num()
@@ -1491,11 +1530,13 @@ def run(
             dcp_m = 32
         elif tokens <= 128:
             dcp_m = 64
-        else:
+        elif tokens <= 256:
             dcp_m = 128
+        else:
+            dcp_m = 256
     long_ltp = heads == 96 and head_dim == 128 and kv_dim == 512 and block_num == 32 and 128 < tokens <= 512
     input_m = 256 if (dcp_m and tokens > 128) or long_ltp else _TM
-    split_rows = (dcp_m and tokens <= 256) or (32 <= tokens <= 256 and heads == 96)
+    split_rows = (dcp_m and tokens <= 256) or (0 < tokens <= 256 and heads == 96)
     split_cq = (
         split_rows and head_dim == 128 and kv_dim == 512
         and low_rank == 1536 and hidden % 1024 == 0 and block_num == 32
@@ -1573,16 +1614,23 @@ def run(
         tokens <= 512 and heads == 96 and head_dim == 128 and kv_dim == 512
         and low_rank <= 2048 and low_rank % 256 == 0 and block_num == 32
     )
-    c1v1 = bool(dcp_m and tokens <= 32) or staged_heads and tokens <= 64
     ltp_m = 256 if staged_heads and tokens > 128 else (32 if tokens <= 32 else (64 if tokens <= 64 else 128))
+    short_d192 = (
+        tokens <= 8 and hidden == 6144 and low_rank == 2048 and heads == 64
+        and head_dim == 192 and kv_dim == 512 and block_num == 32
+    )
+    c1v1 = short_d192 or bool(dcp_m and tokens <= 32) or staged_heads and tokens <= 64
     ltp_ring = staged_heads and tokens > ltp_m
     cq_tile_n = 192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN
-    coarse_cq = staged_heads and split_cq and 96 < tokens <= 128 and hidden % 1792 == 0
-    launch_key = (*key, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq)
+    coarse_short_cq = hidden == 7168 and low_rank == 1536 and tokens <= 128 and (
+        dcp_m != 0 or staged_heads
+    )
+    coarse_cq = coarse_short_cq or (staged_heads and split_cq and 96 < tokens <= 128 and hidden % 1792 == 0)
+    launch_key = (*key, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192)
     artifact = _COMPILED.get(launch_key)
     if artifact is None:
         kernel = mla_prolog_kernel_c1v1 if c1v1 else mla_prolog_kernel
-        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, options="--npu-arch 3510")
+        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, options="--npu-arch 3510")
         _COMPILED[launch_key] = artifact
     artifact(*bound, block_num=block_num)
     torch.npu.synchronize(device)
