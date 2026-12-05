@@ -198,7 +198,7 @@ def _mx_stage_load(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, bl
 
 
 @tla.jit
-def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc, block_row, block_col, kk, k_tiles, sk, ab_ready, l1_free, l0_ready, l0_free, resident_a, full_a, full_sa, tile_k, tile_n, unit_sync, first_k, tile_m, inner_k, cache_first_panels):
+def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc, block_row, block_col, kk, k_tiles, sk, ab_ready, l1_free, l0_ready, l0_free, resident_a, full_a, full_sa, tile_k, tile_n, unit_sync, first_k, tile_m, inner_k, cache_first_panels, pair_ready):
     """L1 to L0 and one MX mmad. Releasing ``l1_free`` lets the other buffer load."""
     dtype_a = gm_a.ptr.dtype
     dtype_b = gm_b.ptr.dtype
@@ -221,7 +221,36 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
     t_l1sa = tla.make_tensor_like(l1sa, gm_sa_t, tla.arch.zZMxScale)
     t_l1sb = tla.make_tensor_like(l1sb, gm_sb_t, tla.arch.nNMxScale)
     tla.wait_flag(ab_ready)
-    if tla.const_expr(inner_k):
+    if tla.const_expr(pair_ready is not None):
+        # Two K128 transfers share one K256 L1 panel.
+        a_shape = tla.make_shape(m_valid, 128)
+        b_shape = tla.make_shape(128, n_valid)
+        sa_shape = tla.make_shape(m_valid, 4)
+        sb_shape = tla.make_shape(4, n_valid)
+        a_layout = tla.make_layout_with_tag((m_valid, 128), dtype_a, tla.arch.zN)
+        b_layout = tla.make_layout_with_tag((128, n_valid), dtype_b, tla.arch.nZ)
+        a0 = tla.make_tensor(l0a, a_layout)
+        a1 = tla.make_tensor(l0a + 256 * 128, a_layout)
+        b0 = tla.make_tensor(l0b, b_layout)
+        b1 = tla.make_tensor(l0b + 128 * 192, b_layout)
+        tla.wait_flag(l0_free)
+        tla.copy(a0, tla.get_tile(t_l1a, tla.make_coord(0, 0), a_shape),
+                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, 0), sa_shape))
+        tla.copy(b0, tla.get_tile(t_l1b, tla.make_coord(0, 0), b_shape),
+                 scale=tla.get_tile(t_l1sb, tla.make_coord(0, 0), sb_shape))
+        tla.set_flag(l0_ready)
+        tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, 128), a_shape),
+                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, 4), sa_shape))
+        tla.copy(b1, tla.get_tile(t_l1b, tla.make_coord(128, 0), b_shape),
+                 scale=tla.get_tile(t_l1sb, tla.make_coord(4, 0), sb_shape))
+        tla.set_flag(pair_ready)
+        tla.set_flag(l1_free)
+        tla.wait_flag(l0_ready)
+        tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k))
+        tla.wait_flag(pair_ready)
+        tla.mmad_mx(acc, a1, b1, init_c=False)
+        tla.set_flag(l0_free)
+    elif tla.const_expr(inner_k):
         t_l0a = tla.make_tensor(l0a, tla.make_layout_with_tag((m_valid, inner_k), dtype_a, tla.arch.zN))
         t_l0b = tla.make_tensor(l0b, tla.make_layout_with_tag((inner_k, n_valid), dtype_b, tla.arch.nZ))
         groups = inner_k // 32
@@ -304,7 +333,7 @@ def _prefetch_first_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m, he
 
 
 @tla.jit
-def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, c1v1=False, released=None, absorb_events=None, inner_k=0, cache_first_panels=False):
+def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, c1v1=False, released=None, absorb_events=None, inner_k=0, cache_first_panels=False, pair_ready=None):
     """One MXFP8 GEMM. Two L1 buffers let the next K tile load during L1 to L0."""
     ab0, ab1, l0_ready, l1_0, l1_1, l0_avail = flags
     sa_rows = gm_sa.origin_shape[0]
@@ -397,7 +426,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                     )
                 _mx_stage_math(
                     gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc,
-                    block_row, block_col, kk, k_tiles, sk, ab0, l1_0, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels,
+                    block_row, block_col, kk, k_tiles, sk, ab0, l1_0, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready,
                 )
             else:
                 if local_k + 1 < k_tiles:
@@ -409,7 +438,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                         _prefetch_first_absorb_weight(chain[0], chain[3], block_col, l1_0, chain[7][0], tile_m == 256, tile_n - _KR)
                 _mx_stage_math(
                     gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, acc,
-                    block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels,
+                    block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready,
                 )
         if not early_absorb:
             tla.wait_flag(l1_0)
@@ -1273,6 +1302,10 @@ def _mla_prolog_kernel(
         )
     else:
         absorb_events = None
+    if tla.const_expr(staged_heads and ltp_m == 256):
+        up_second = tla.flag("up_second_l0_ready", tla.pipes.MTE1, tla.pipes.CUBE)
+    else:
+        up_second = None
     if tla.const_expr(ltp_ring):
         released = (
             tla.cross_flag("head_slot0_released", mode=2),
@@ -1327,7 +1360,7 @@ def _mla_prolog_kernel(
                 ),
                 c1v1=c1v1, released=released, tile_m=256 if ltp_m == 256 else _TM, absorb_events=absorb_events,
                 # The fixed three heads share the first two normalized Q panels.
-                cache_first_panels=(wide_input and split_cq) or ltp_ring,
+                cache_first_panels=(wide_input and split_cq) or ltp_ring, pair_ready=up_second,
             )
         elif tla.const_expr(dcp_m):
             _mx_tiles(
