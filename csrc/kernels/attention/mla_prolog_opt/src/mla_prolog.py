@@ -1384,6 +1384,10 @@ def _mla_prolog_kernel(
         )
     else:
         released = None
+    publish_cq = staged_heads and coarse_cq and split_cq and ltp_m <= 128
+    if tla.const_expr(publish_cq):
+        cq_producers = tla.cross_flag("cq_producers_done", mode=0)
+        cq_for_norm = tla.cross_flag("cq_for_norm", mode=4 if c1v1 else 2)
     with tla.cube():
         cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * ((mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n)
         cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
@@ -1394,6 +1398,12 @@ def _mla_prolog_kernel(
             mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
             split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
         )
+        if tla.const_expr(publish_cq):
+            # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
+            # MTE2, MTE1 and Cube pipes available to start Ckv.
+            tla.cross_core_set_flag(cq_producers, tla.pipes.FIX)
+            tla.cross_core_wait_flag(cq_producers, tla.pipes.FIX)
+            _head_ready(cq_for_norm, c1v1)
         if tla.const_expr(split_cq or input_m == 256):
             _mx_tiles(
                 token_x, weight_dkv, scale_x, scale_dkv, mm2,
@@ -1403,7 +1413,8 @@ def _mla_prolog_kernel(
             )
         else:
             _mx_tiles(token_x, weight_dkv, scale_x, scale_dkv, mm2, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx2, cq_tiles, False, small_q, small_q_scale, 512)
-        tla.sync_all()
+        if tla.const_expr(not publish_cq):
+            tla.sync_all()
         tla.sync_all()
         if tla.const_expr(short_d192):
             next_head_weight = (
@@ -1463,7 +1474,10 @@ def _mla_prolog_kernel(
                 (norm_eps, norm_alpha, norm_inv), kv_params, query_u8.origin_shape[1],
             )
         tla.pipe_barrier(tla.pipes.ALL)
-        tla.sync_all()
+        if tla.const_expr(publish_cq):
+            _wait_head(cq_for_norm, c1v1)
+        else:
+            tla.sync_all()
         _norm_quant_query(
             mm1, query_u8, scale_u8,
             cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128),
