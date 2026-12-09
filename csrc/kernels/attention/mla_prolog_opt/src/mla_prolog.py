@@ -616,14 +616,14 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                     _head_ready(ready[2], c1v1)
                 # MTE2 can fetch the absorption weight while FIX writes this head.
                 more_heads = block + cores < blocks
+                prefetch = (gm_b, gm_sb, block_col + cores, next_head_weight, ab0, tile_n) if tla.const_expr(next_head_weight is not None) else None
                 if tla.const_expr(tile_m == 256 or absorb_slot != 0):
                     _absorb_qc_m256(
                         qc, query_weight, query, b1, b1_next, a0, b0, l0c + absorb_slot, bf_flags,
                         block_col, fix_done, b_next_ready, grid_n, block_row * tile_m, retire, more_heads, mad_done, early_absorb,
-                        absorb_events, tile_m, block != first if absorb_slot else False,
+                        absorb_events, absorb_slot // 192 if absorb_slot else tile_m, block != first if absorb_slot else False, prefetch,
                     )
                 else:
-                    prefetch = (gm_b, gm_sb, block_col + cores, next_head_weight, ab0) if tla.const_expr(next_head_weight is not None) else None
                     _absorb_qc(
                         qc, query_weight, query, b1, b1_next, a0, b0, l0c, bf_flags,
                         block_col, fix_done, b_next_ready, grid_n, block_row * tile_m, retire, more_heads, early_absorb, head_dim, prefetch,
@@ -634,9 +634,9 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
 
 
 @tla.jit
-def _load_next_head_weight(weight, scale, head, l1, ready):
-    tile = tla.tile_view(weight, tla.make_shape(256, 256), tla.make_coord(0, head))
-    scale_tile = tla.tile_view(scale, tla.make_shape(8, 256), tla.make_coord(0, head))
+def _load_next_head_weight(weight, scale, head, l1, ready, cols=256):
+    tile = tla.tile_view(weight, tla.make_shape(256, cols), tla.make_coord(0, head))
+    scale_tile = tla.tile_view(scale, tla.make_shape(8, cols), tla.make_coord(0, head))
     tag = tla.arch.nZ if tile.layout_tag in ("ColumnMajor", "nZ") else tla.arch.zN
     b = tla.make_tensor_like(l1[0], tile, tag)
     sb = tla.make_tensor_like(l1[1], scale_tile, tla.arch.nNMxScale)
@@ -678,9 +678,9 @@ def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_rea
         tla.wait_flag(first_b_free)
         tla.copy(first_b, tla.get_tile(gt, tla.make_coord(128, 0), tla.make_shape(64, 512)))
         tla.set_flag(b_ready)
-        if tla.const_expr(prefetch is not None):
-            if more_heads:
-                _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4])
+    if tla.const_expr(prefetch is not None):
+        if more_heads:
+            _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4], prefetch[5])
     tla.set_flag(l0_ready)
     tla.wait_flag(l0_ready)
     tla.mmad(acc, l0_q, l0_w, init_c=True, unit_flag=0b10)
@@ -744,7 +744,7 @@ def _absorb_panel(a, l1b, out, l0b, l0c, l0_ready, mad_done, wb_free, wc_free, l
 
 
 @tla.jit
-def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, mad_done, first_preloaded, events, rows_slot, wait_writeback):
+def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, mad_done, first_preloaded, events, rows_slot, wait_writeback, prefetch=None):
     """Keep Qc in L0A, alternating L0B and L0C for four N128 panels."""
     b_ready, l0_ready, _, _ = flags
     b0_free, b1_free, c0_free, c1_free = events
@@ -767,6 +767,9 @@ def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, q
         tla.set_flag(b_ready)
     tla.copy(second_b, tla.get_tile(gm_weight, tla.make_coord(0, 256), b_shape))
     tla.set_flag(b_next_ready)
+    if tla.const_expr(prefetch is not None):
+        if more_heads:
+            _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4], prefetch[5])
     tla.wait_flag(qc_ready)
     a = tla.make_tensor_like(l0a, qc, tla.arch.zN)
     tla.copy(a, qc)
@@ -1574,7 +1577,12 @@ def _mla_prolog_kernel(
             tla.cross_flag("second_head_ready", mode=4 if c1v1 else 2),
             tla.cross_flag("third_head_ready", mode=4 if c1v1 else 2),
         )
-    if tla.const_expr((staged_heads and ltp_m >= 128) or dcp_m == 256):
+    absorb_m64 = (
+        staged_heads and ltp_m == 64 and token_x.origin_shape[0] == 64
+        and token_x.origin_shape[1] == 7168 and query_norm.origin_shape[1] == 1536
+        and query.origin_shape[1] == 96 * 576
+    )
+    if tla.const_expr((staged_heads and ltp_m >= 128) or dcp_m == 256 or absorb_m64):
         absorb_events = (
             tla.flag("absorb_panel_b0_free", tla.pipes.CUBE, tla.pipes.MTE1),
             tla.flag("absorb_panel_b1_free", tla.pipes.CUBE, tla.pipes.MTE1),
@@ -1663,6 +1671,18 @@ def _mla_prolog_kernel(
             )
         elif tla.const_expr(staged_heads):
             pin_q = publish_cq and ltp_m == 32 and mm1.origin_shape[0] == 32
+            next_weight_scope = coarse_cq and query.origin_shape[1] == 96 * 576
+            if tla.const_expr(next_weight_scope and token_x.origin_shape[0] == 128):
+                # Bulk Qnorm uses the A buffers, leaving the tail after Wuk free.
+                next_weights = (l1b2 + 64 * 1024, l1sb2 + 8 * 192)
+            elif tla.const_expr(next_weight_scope and token_x.origin_shape[0] == 96):
+                # The B tail holds two Qnorm panels on this path.
+                next_weights = (
+                    tla.allocate(256 * 192, token_x.ptr.dtype, tla.AddressSpace.l1, 512),
+                    tla.allocate(8 * 192, tla.Float8E8M0, tla.AddressSpace.l1, 512),
+                )
+            else:
+                next_weights = None
             # Leave the tail of L0A available for BF16 absorption.
             absorb_a = l0a_f + 6 * 32 * 128 if tla.const_expr(pin_q) else l0a_f
             _mx_tiles(
@@ -1679,7 +1699,9 @@ def _mla_prolog_kernel(
                 # The fixed three heads share the first two normalized Q panels.
                 cache_first_panels=(0 if use_bulk_q else (6 if coarse_cq and ltp_m == 128 else (2 if (wide_input and split_cq) or ltp_ring else 0))),
                 bulk_q=(l1a, l1sa, l1a2, l1sa2) if use_bulk_q else None,
-                pair_ready=up_second, absorb_slot=128 * 192 if ltp_m == 128 else 0, pair_free=up_second_free, pinned_a=pin_q,
+                pair_ready=up_second, absorb_slot=ltp_m * 192 if ltp_m == 128 or absorb_m64 else 0,
+                pair_free=up_second_free, pinned_a=pin_q,
+                next_head_weight=next_weights,
             )
         elif tla.const_expr(dcp_m):
             _mx_tiles(
