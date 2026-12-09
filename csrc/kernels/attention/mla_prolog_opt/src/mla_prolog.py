@@ -1417,14 +1417,17 @@ def _mla_prolog_kernel(
     cq_tile_n: tla.Constexpr[int],
     coarse_cq: tla.Constexpr[bool],
     short_d192: tla.Constexpr[bool],
+    decode_d192: tla.Constexpr[bool],
 ) -> None:
     vectors = 1 if c1v1 else 2
-    long_d192 = (
-        768 <= token_x.origin_shape[0] <= 2048 and token_x.origin_shape[1] == 6144
+    d192_split = (
+        token_x.origin_shape[1] == 6144
         and query_norm.origin_shape[1] == 2048 and mm3.origin_shape[1] == 64 * 256
         and weight_uk.origin_shape[0] == 64 * 192 and weight_uk.origin_shape[1] == 512
         and query.origin_shape[1] == 64 * 512 and query_rope.origin_shape[1] == 64 * 64
     )
+    long_d192 = d192_split and 512 <= token_x.origin_shape[0] <= 8192
+    reuse_d192 = long_d192 or decode_d192
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
     l1a = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(896 * _TN if coarse_cq else 512 * (256 if short_d192 else (192 if wide_input else _TN)), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
@@ -1449,7 +1452,7 @@ def _mla_prolog_kernel(
     l0a = tla.allocate(_TM * 512, token_x.ptr.dtype, tla.AddressSpace.l0a, 1024)
     l0b = tla.allocate(512 * _TN, token_x.ptr.dtype, tla.AddressSpace.l0b, 1024)
     l0c_rows = (128 if ltp_m == 256 else ltp_m) if staged_heads else (128 if dcp_m == 256 else dcp_m)
-    l0c_size = 256 * 256 if long_d192 else (l0c_rows * 512 if l0c_rows else _TM * _TN)
+    l0c_size = _TM * 512 if decode_d192 else (256 * 256 if long_d192 else (l0c_rows * 512 if l0c_rows else _TM * _TN))
     l0c = tla.allocate(l0c_size, tla.Float32, tla.AddressSpace.l0c, 1024)
     use_bulk_q = (staged_heads and coarse_cq and ltp_m == 128
                   and query_norm.origin_shape[0] == 128 and query_norm.origin_shape[1] == 1536)
@@ -1460,8 +1463,9 @@ def _mla_prolog_kernel(
         l1a_f = tla.recast_ptr(l1a, dtype=tla.BFloat16)
         l1b_f = tla.recast_ptr(l1b, dtype=tla.BFloat16)
     else:
-        l1a_f = tla.allocate(_TM * _TK, tla.BFloat16, tla.AddressSpace.l1, 512)
-        l1b_f = tla.allocate(_TK * _TN, tla.BFloat16, tla.AddressSpace.l1, 512)
+        absorb_k = 192 if reuse_d192 else _TK
+        l1a_f = tla.allocate(_TM * absorb_k, tla.BFloat16, tla.AddressSpace.l1, 512)
+        l1b_f = tla.allocate(_TN * (2 * _TK - absorb_k), tla.BFloat16, tla.AddressSpace.l1, 512)
     l0a_f = tla.recast_ptr(l0a, dtype=tla.BFloat16)
     l0b_f = tla.recast_ptr(l0b, dtype=tla.BFloat16)
     pack = tla.make_tensor(
@@ -1523,7 +1527,7 @@ def _mla_prolog_kernel(
         tla.make_layout(tla.make_shape(1, 24576), tla.make_stride(24576, 1)),
     )
     rope_trig = tla.make_tensor(
-        tla.allocate(16384 if (staged_heads and ltp_m == 256) or dcp_m == 256 else (8192 if dcp_m == 128 or staged_heads and ltp_m >= 64 else (4096 if staged_heads or dcp_m or short_d192 else 128)), tla.BFloat16, tla.AddressSpace.ub, 256),
+        tla.allocate(16384 if (staged_heads and ltp_m == 256) or dcp_m == 256 else (8192 if dcp_m == 128 or staged_heads and ltp_m >= 64 or decode_d192 else (4096 if staged_heads or dcp_m or short_d192 else 128)), tla.BFloat16, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(1, 128), tla.make_stride(128, 1)),
     )
     mx1 = (
@@ -1556,7 +1560,7 @@ def _mla_prolog_kernel(
         tla.flag("bf_l1a", tla.pipes.MTE1, tla.pipes.MTE2),
         tla.flag("bf_l0a", tla.pipes.CUBE, tla.pipes.MTE1),
     )
-    if tla.const_expr(staged_heads or dcp_m or short_d192):
+    if tla.const_expr(staged_heads or dcp_m or short_d192 or decode_d192):
         mad_done = tla.flag("up_projection_done", tla.pipes.CUBE, tla.pipes.FIX)
         fix_done = tla.flag("qc_in_l1", tla.pipes.FIX, tla.pipes.MTE1)
         b_next_ready = tla.flag("bf16_second_weight", tla.pipes.MTE2, tla.pipes.MTE1)
@@ -1689,6 +1693,18 @@ def _mla_prolog_kernel(
                 ),
                 tile_m=dcp_m, c1v1=c1v1, absorb_events=absorb_events,
             )
+        elif tla.const_expr(decode_d192):
+            _mx_tiles(
+                query_norm, weight_uq, scale_mx, scale_uq, mm3,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx3, 0, query_norm.origin_shape[0] <= 64, small_q, small_q_scale, 256, 256,
+                (
+                    weight_uk, query, l1a_f, tla.recast_ptr(l1b, dtype=tla.BFloat16),
+                    tla.recast_ptr(l1b2, dtype=tla.BFloat16),
+                    l0a_f, l0b_f, bf, ready, mad_done, fix_done, b_next_ready, retire,
+                ),
+                tile_m=_TM,
+            )
         else:
             if tla.const_expr(long_d192):
                 _mx_tiles(
@@ -1722,7 +1738,7 @@ def _mla_prolog_kernel(
             tla.sync_all()
         _norm_quant_query(
             mm1, query_u8, scale_u8,
-            cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128) or long_d192,
+            cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128) or reuse_d192,
         )
         tla.pipe_barrier(tla.pipes.ALL)
         tla.sync_all()
@@ -1761,6 +1777,12 @@ def _mla_prolog_kernel(
             _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head, 1, 64, trig_rows=8, head_dim=192)
             _wait_head(ready[1], True)
             _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 1, 64, trig_rows=8, head_dim=192)
+        elif tla.const_expr(decode_d192):
+            head = tla.arch.block_idx()
+            _wait_head(ready[0], False)
+            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head, 2, 64, trig_rows=64, head_dim=192)
+            _wait_head(ready[1], False)
+            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 2, 64, trig_rows=64, head_dim=192)
         elif tla.const_expr(staged_heads):
             head = tla.arch.block_idx()
             step = tla.arch.block_num()
@@ -1990,6 +2012,10 @@ def run(
         tokens <= 8 and hidden == 6144 and low_rank == 2048 and heads == 64
         and head_dim == 192 and kv_dim == 512 and block_num == 32
     )
+    decode_d192 = (
+        16 < tokens <= 128 and hidden == 6144 and low_rank == 2048 and heads == 64
+        and head_dim == 192 and kv_dim == 512 and block_num == 32 and int(query_layout) == 0
+    )
     c1v1 = short_d192 or bool(dcp_m and tokens <= 32) or staged_heads and tokens <= 64
     ltp_ring = staged_heads and tokens > ltp_m
     cq_tile_n = 256 if short_d192 else (192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN)
@@ -1997,11 +2023,11 @@ def run(
         dcp_m != 0 or staged_heads
     )
     coarse_cq = coarse_short_cq or (staged_heads and split_cq and 96 < tokens <= 128 and hidden % 1792 == 0)
-    launch_key = (*key, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192)
+    launch_key = (*key, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, decode_d192)
     artifact = _COMPILED.get(launch_key)
     if artifact is None:
         kernel = mla_prolog_kernel_c1v1 if c1v1 else mla_prolog_kernel
-        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, options="--npu-arch 3510")
+        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, decode_d192, options="--npu-arch 3510")
         _COMPILED[launch_key] = artifact
     artifact(*bound, block_num=block_num)
     torch.npu.synchronize(device)
