@@ -795,6 +795,65 @@ def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, q
 
 
 @tla.jit
+def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flags):
+    """Keep one head's Wuk in L1, and reuse each Qc row tile for four output panels."""
+    ab_ready, l0_ready, l1_avail, l0_avail = flags
+    rows = mm3.origin_shape[0]
+    projection_stride = mm3.origin_shape[1]
+    query_stride = query.origin_shape[1]
+    weight_shape = tla.make_shape(192, 128)
+    weight_l1_layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
+    b = tla.make_tensor(l0b, tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.nZ))
+    for head in tla.range(tla.arch.block_idx(), 64, tla.arch.block_num()):
+        gm_weight = tla.make_tensor(
+            weight.ptr + head * 192 * 512,
+            tla.make_layout(tla.make_shape(192, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
+        )
+        gm_qc = tla.make_tensor(
+            mm3.ptr + head * 256,
+            tla.make_layout(tla.make_shape(rows, 192), tla.make_stride(projection_stride, 1),
+                            layoutTag=tla.arch.RowMajor),
+        )
+        gm_query = tla.make_tensor(
+            query.ptr + head * 512,
+            tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(query_stride, 1),
+                            layoutTag=tla.arch.RowMajor),
+        )
+        for panel in (0, 1, 2, 3):
+            w = tla.make_tensor(weight_slots[panel], weight_l1_layout)
+            tla.copy(w, tla.get_tile(gm_weight, tla.make_coord(0, panel * 128), weight_shape))
+
+        tla.set_flag(l1_avail)
+        tla.set_flag(l0_avail)
+        for row in tla.range((rows + 127) // 128):
+            src = tla.tile_view(gm_qc, tla.make_shape(128, 192), tla.make_coord(row, 0))
+            row_count = src.origin_shape[0]
+            a1 = tla.make_tensor(l1a, tla.make_layout_with_tag((row_count, 192), tla.BFloat16, tla.arch.zN))
+            a0 = tla.make_tensor_like(l0a, a1, tla.arch.zN)
+            tla.wait_flag(l1_avail)
+            tla.copy(a1, src)
+            tla.set_flag(ab_ready)
+            tla.wait_flag(ab_ready)
+            tla.wait_flag(l0_avail)
+            tla.copy(a0, a1)
+            tla.set_flag(l1_avail)
+            for panel in (0, 1, 2, 3):
+                if tla.const_expr(panel != 0):
+                    tla.wait_flag(l0_avail)
+                w = tla.make_tensor(weight_slots[panel], weight_l1_layout)
+                tla.copy(b, w)
+                tla.set_flag(l0_ready)
+                tla.wait_flag(l0_ready)
+                out = tla.tile_view(gm_query, tla.make_shape(128, 128), tla.make_coord(row, panel))
+                acc = tla.make_tensor_like(l0c, out)
+                tla.mmad(acc, a0, b, init_c=True, unit_flag=0b11)
+                tla.set_flag(l0_avail)
+                tla.copy(out, acc, tla.params.CopyL0C2DstParams(unit_flag=0b11))
+        tla.wait_flag(l1_avail)
+        tla.wait_flag(l0_avail)
+
+
+@tla.jit
 def _bf16_tiles(mm3, weight, query, l1a, l1b, l0a, l0b, l0c, flags, owned_head=None, tile_m=_TM, tile_n=_TN, tile_k=_TK):
     """Batched BF16 GEMM. Qc is the leading columns of each head in BF16 MM3."""
     ab_ready, l0_ready, l1_avail, l0_avail = flags
@@ -1171,6 +1230,46 @@ def _norm_quant_query(
 
 
 @tla.jit
+def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
+    """Read the rotary columns only, with one 32-lane group per head."""
+    aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
+    nav = tla.arch.block_num() * 2
+    rows, width = mm3.origin_shape
+    packed = tla.make_tensor(
+        tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16),
+        tla.make_layout(tla.make_shape(64, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor),
+    )
+    for row in tla.range(aiv, rows, nav):
+        rotary = tla.make_tensor(
+            mm3.ptr + row * width + 192,
+            tla.make_layout(tla.make_shape(64, 64), tla.make_stride(256, 1), layoutTag=tla.arch.RowMajor),
+        )
+        tla.copy(packed, rotary)
+        tla.copy(
+            tla.get_tile(ub_trig, tla.make_coord(0, 0), tla.make_shape(1, _KR)),
+            tla.get_tile(sin, tla.make_coord(row, 0), tla.make_shape(1, _KR)),
+        )
+        tla.copy(
+            tla.get_tile(ub_trig, tla.make_coord(0, _KR), tla.make_shape(1, _KR)),
+            tla.get_tile(cos, tla.make_coord(row, 0), tla.make_shape(1, _KR)),
+        )
+        tla.pipe_barrier(tla.pipes.ALL)
+        with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
+            tid, _, _ = tla.arch.thread_idx()
+            lane = tid % _HALF
+            for first_head in tla.range(0, 64, 4):
+                head = first_head + tid // _HALF
+                dst = head * _KR + lane
+                even = packed[head, lane * 2].to(tla.Float32)
+                odd = packed[head, lane * 2 + 1].to(tla.Float32)
+                lower = even * ub_trig[0, _KR + lane].to(tla.Float32) - odd * ub_trig[0, lane].to(tla.Float32)
+                upper = even * ub_trig[0, lane + _HALF].to(tla.Float32) + odd * ub_trig[0, _KR + _HALF + lane].to(tla.Float32)
+                query_rope[row, dst] = lower.to(tla.BFloat16)
+                query_rope[row, dst + _HALF] = upper.to(tla.BFloat16)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
 def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
     """Rotate BF16 MM3 columns and store directly in the requested output layout."""
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
@@ -1320,6 +1419,12 @@ def _mla_prolog_kernel(
     short_d192: tla.Constexpr[bool],
 ) -> None:
     vectors = 1 if c1v1 else 2
+    long_d192 = (
+        768 <= token_x.origin_shape[0] <= 2048 and token_x.origin_shape[1] == 6144
+        and query_norm.origin_shape[1] == 2048 and mm3.origin_shape[1] == 64 * 256
+        and weight_uk.origin_shape[0] == 64 * 192 and weight_uk.origin_shape[1] == 512
+        and query.origin_shape[1] == 64 * 512 and query_rope.origin_shape[1] == 64 * 64
+    )
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
     l1a = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(896 * _TN if coarse_cq else 512 * (256 if short_d192 else (192 if wide_input else _TN)), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
@@ -1344,7 +1449,8 @@ def _mla_prolog_kernel(
     l0a = tla.allocate(_TM * 512, token_x.ptr.dtype, tla.AddressSpace.l0a, 1024)
     l0b = tla.allocate(512 * _TN, token_x.ptr.dtype, tla.AddressSpace.l0b, 1024)
     l0c_rows = (128 if ltp_m == 256 else ltp_m) if staged_heads else (128 if dcp_m == 256 else dcp_m)
-    l0c = tla.allocate(l0c_rows * 512 if l0c_rows else _TM * _TN, tla.Float32, tla.AddressSpace.l0c, 1024)
+    l0c_size = 256 * 256 if long_d192 else (l0c_rows * 512 if l0c_rows else _TM * _TN)
+    l0c = tla.allocate(l0c_size, tla.Float32, tla.AddressSpace.l0c, 1024)
     use_bulk_q = (staged_heads and coarse_cq and ltp_m == 128
                   and query_norm.origin_shape[0] == 128 and query_norm.origin_shape[1] == 1536)
     if tla.const_expr(use_bulk_q):
@@ -1494,22 +1600,36 @@ def _mla_prolog_kernel(
         cq_producers = tla.cross_flag("cq_producers_done", mode=0)
         cq_for_norm = tla.cross_flag("cq_for_norm", mode=4 if c1v1 else 2)
     with tla.cube():
-        cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * ((mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n)
-        cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
-        cq_inner = 448 if coarse_cq else (256 if wide_input or short_d192 else 0)
-        _mx_tiles(
-            token_x, weight_dq, scale_x, scale_dq, mm1,
-            l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
-            mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
-            split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
-        )
+        if tla.const_expr(long_d192):
+            cq_tiles = ((mm1.origin_shape[0] + 255) // 256) * (mm1.origin_shape[1] // 256)
+            _mx_tiles(
+                token_x, weight_dq, scale_x, scale_dq, mm1,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx1, 0, False, small_q, small_q_scale, 256, 256, tile_m=256,
+            )
+        else:
+            cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * ((mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n)
+            cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
+            cq_inner = 448 if coarse_cq else (256 if wide_input or short_d192 else 0)
+            _mx_tiles(
+                token_x, weight_dq, scale_x, scale_dq, mm1,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
+                split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
+            )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
             # MTE2, MTE1 and Cube pipes available to start Ckv.
             tla.cross_core_set_flag(cq_producers, tla.pipes.FIX)
             tla.cross_core_wait_flag(cq_producers, tla.pipes.FIX)
             _head_ready(cq_for_norm, c1v1)
-        if tla.const_expr(split_cq or input_m == 256):
+        if tla.const_expr(long_d192):
+            _mx_tiles(
+                token_x, weight_dkv, scale_x, scale_dkv, mm2,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx2, cq_tiles, False, small_q, small_q_scale, 256, 192, tile_m=256,
+            )
+        elif tla.const_expr(split_cq or input_m == 256):
             _mx_tiles(
                 token_x, weight_dkv, scale_x, scale_dkv, mm2,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
@@ -1570,12 +1690,25 @@ def _mla_prolog_kernel(
                 tile_m=dcp_m, c1v1=c1v1, absorb_events=absorb_events,
             )
         else:
-            if query_norm.origin_shape[0] <= 64 and query_norm.origin_shape[1] <= 2048 and query_norm.origin_shape[1] % 256 == 0:
+            if tla.const_expr(long_d192):
+                _mx_tiles(
+                    query_norm, weight_uq, scale_mx, scale_uq, mm3,
+                    l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                    mx3, 0, False, small_q, small_q_scale, 256, 256, tile_m=256,
+                )
+            elif query_norm.origin_shape[0] <= 64 and query_norm.origin_shape[1] <= 2048 and query_norm.origin_shape[1] % 256 == 0:
                 _mx_tiles(query_norm, weight_uq, scale_mx, scale_uq, mm3, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx3, 0, True, small_q, small_q_scale, 256)
             else:
                 _mx_tiles(query_norm, weight_uq, scale_mx, scale_uq, mm3, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx3, 0, False, small_q, small_q_scale, 256)
             tla.sync_all()
-            _bf16_tiles(mm3, weight_uk, query, l1a_f, l1b_f, l0a_f, l0b_f, l0c, bf)
+            if tla.const_expr(long_d192):
+                weight_slots = (
+                    tla.recast_ptr(l1a, dtype=tla.BFloat16), tla.recast_ptr(l1b, dtype=tla.BFloat16),
+                    tla.recast_ptr(l1a2, dtype=tla.BFloat16), tla.recast_ptr(l1b2, dtype=tla.BFloat16),
+                )
+                _bf16_absorb_d192(mm3, weight_uk, query, weight_slots, l1a_f, l0a_f, l0b_f, l0c, bf)
+            else:
+                _bf16_tiles(mm3, weight_uk, query, l1a_f, l1b_f, l0a_f, l0b_f, l0c, bf)
     with tla.vector():
         if not c1v1 or tla.arch.block_idx() < query_u8.origin_shape[0]:
             _prepare_norm_params(
@@ -1589,7 +1722,7 @@ def _mla_prolog_kernel(
             tla.sync_all()
         _norm_quant_query(
             mm1, query_u8, scale_u8,
-            cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128),
+            cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128) or long_d192,
         )
         tla.pipe_barrier(tla.pipes.ALL)
         tla.sync_all()
@@ -1657,7 +1790,10 @@ def _mla_prolog_kernel(
                 )
         else:
             tla.sync_all()
-            _store_rope(mm3, sin, cos, weight_uk, query_rope, rope_fp, rope_trig)
+            if tla.const_expr(long_d192):
+                _store_rope_d192(mm3, sin, cos, query_rope, rope_fp, rope_trig)
+            else:
+                _store_rope(mm3, sin, cos, weight_uk, query_rope, rope_fp, rope_trig)
 
 
 mla_prolog_kernel = tla.kernel(_mla_prolog_kernel, core_ratio=tla.arch.C1V2)
