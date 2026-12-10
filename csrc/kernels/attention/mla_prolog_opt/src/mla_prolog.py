@@ -458,7 +458,7 @@ def _load_q_region(gm_a, gm_sa, q_ptr, scale_ptr, start, width):
 
 
 @tla.jit
-def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, c1v1=False, released=None, absorb_events=None, inner_k=0, cache_first_panels=False, pair_ready=None, next_head_weight=None, absorb_slot=0, pair_free=None, pinned_a=False, bulk_q=None):
+def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, c1v1=False, released=None, absorb_events=None, inner_k=0, cache_first_panels=False, pair_ready=None, next_head_weight=None, absorb_slot=0, pair_free=None, pinned_a=False, bulk_q=None, decode_absorb_slot=0):
     """One MXFP8 GEMM. Two L1 buffers let the next K tile load during L1 to L0."""
     ab0, ab1, l0_ready, l1_0, l1_1, l0_avail = flags
     sa_rows = gm_sa.origin_shape[0]
@@ -517,7 +517,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                 if block != first:
                     tla.wait_flag(retire[0])
                     tla.wait_flag(retire[1])
-                    if tla.const_expr(not absorb_slot):
+                    if tla.const_expr(not absorb_slot and not decode_absorb_slot):
                         tla.wait_flag(retire[2])
             if tla.const_expr(released is not None):
                 generation = block // cores
@@ -654,8 +654,9 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                     )
                 else:
                     _absorb_qc(
-                        qc, query_weight, query, b1, b1_next, a0, b0, l0c, bf_flags,
+                        qc, query_weight, query, b1, b1_next, a0, b0, l0c + decode_absorb_slot, bf_flags,
                         block_col, fix_done, b_next_ready, grid_n, block_row * tile_m, retire, more_heads, early_absorb, head_dim, prefetch,
+                        block != first if tla.const_expr(decode_absorb_slot != 0) else False,
                     )
                 if not more_heads:
                     tla.pipe_barrier(tla.pipes.ALL)
@@ -675,7 +676,7 @@ def _load_next_head_weight(weight, scale, head, l1, ready, cols=256, k_slot=0):
 
 
 @tla.jit
-def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, first_preloaded, head_dim, prefetch):
+def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_ready, b_next_ready, heads, row_start, retire, more_heads, first_preloaded, head_dim, prefetch, wait_writeback=False):
     """Absorb a Qc head, reusing L0B for its 64-wide K panels."""
     b_ready, l0_ready, first_b_free, l0_free = flags
     rows = qc.origin_shape[0]
@@ -712,6 +713,9 @@ def _absorb_qc(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, qc_rea
             _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4], prefetch[5])
     tla.set_flag(l0_ready)
     tla.wait_flag(l0_ready)
+    if wait_writeback:
+        # The upper projection owns a different L0C region.
+        tla.wait_flag(retire[2])
     tla.mmad(acc, l0_q, l0_w, init_c=True, unit_flag=0b10)
     tla.set_flag(l0_free)
     tla.wait_flag(l0_free)
@@ -830,15 +834,34 @@ def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, q
 
 
 @tla.jit
+def _load_absorb_weight_panels(weight, head, slots):
+    gm = tla.make_tensor(
+        weight.ptr + head * 192 * 512,
+        tla.make_layout(tla.make_shape(192, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
+    )
+    shape = tla.make_shape(192, 128)
+    layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
+    for panel in (0, 1, 2, 3):
+        tile = tla.make_tensor(slots[panel], layout)
+        tla.copy(tile, tla.get_tile(gm, tla.make_coord(0, panel * 128), shape))
+
+
+@tla.jit
 def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flags):
     """Keep one head's Wuk in L1, and reuse each Qc row tile for four output panels."""
     ab_ready, l0_ready, l1_avail, l0_avail = flags
     rows = mm3.origin_shape[0]
+    prefetch_wuk = rows == 904
     projection_stride = mm3.origin_shape[1]
     query_stride = query.origin_shape[1]
     weight_shape = tla.make_shape(192, 128)
     weight_l1_layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
     b = tla.make_tensor(l0b, tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.nZ))
+    if tla.const_expr(prefetch_wuk):
+        # The second bank is disjoint from all four first-head panels.
+        bank_panel_size = 192 * 128
+        next_weights = (weight_slots[0] + bank_panel_size, weight_slots[0] + 2 * bank_panel_size,
+                        weight_slots[0] + 3 * bank_panel_size, weight_slots[2] + bank_panel_size)
     for head in tla.range(tla.arch.block_idx(), 64, tla.arch.block_num()):
         w0, w1, w2, w3 = weight_slots
         if (head // tla.arch.block_num()) % 2 == 1:
@@ -864,9 +887,13 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(query_stride, 1),
                             layoutTag=tla.arch.RowMajor),
         )
-        for panel in (0, 1, 2, 3):
-            w = tla.make_tensor(head_weights[panel], weight_l1_layout)
-            tla.copy(w, tla.get_tile(gm_weight, tla.make_coord(0, panel * 128), weight_shape))
+        if tla.const_expr(prefetch_wuk):
+            if head < tla.arch.block_num():
+                _load_absorb_weight_panels(weight, head, head_weights)
+        else:
+            for load_panel in (0, 1, 2, 3):
+                load_weight = tla.make_tensor(head_weights[load_panel], weight_l1_layout)
+                tla.copy(load_weight, tla.get_tile(gm_weight, tla.make_coord(0, load_panel * 128), weight_shape))
 
         tla.set_flag(l1_avail)
         tla.set_flag(l0_avail)
@@ -882,6 +909,9 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             tla.wait_flag(l0_avail)
             tla.copy(a0, a1)
             tla.set_flag(l1_avail)
+            if tla.const_expr(prefetch_wuk):
+                if head < tla.arch.block_num() and row + 1 == (rows + 127) // 128:
+                    _load_absorb_weight_panels(weight, head + tla.arch.block_num(), next_weights)
             for panel in (0, 1, 2, 3):
                 if tla.const_expr(panel != 0):
                     tla.wait_flag(l0_avail)
@@ -1794,6 +1824,8 @@ def _mla_prolog_kernel(
                 cache_first_panels=5,
                 pair_ready=up_second,
                 pair_free=up_second_free,
+                decode_absorb_slot=((query_norm.origin_shape[0] + 15) // 16 * 16 * 256
+                                    if query_norm.origin_shape[0] == 80 else 0),
             )
         elif tla.const_expr(decode_d192):
             _mx_tiles(
