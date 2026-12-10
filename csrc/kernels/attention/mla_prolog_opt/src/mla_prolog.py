@@ -256,17 +256,19 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
     t_l1sb = tla.make_tensor_like(l1sb, gm_sb_t, tla.arch.nNMxScale)
     tla.wait_flag(ab_ready)
     if tla.const_expr(pair_ready is not None):
-        # Two K128 transfers share one K256 L1 panel.
-        a_shape = tla.make_shape(m_valid, 128)
-        b_shape = tla.make_shape(128, n_valid)
-        sa_shape = tla.make_shape(m_valid, 4)
-        sb_shape = tla.make_shape(4, n_valid)
-        a_layout = tla.make_layout_with_tag((m_valid, 128), dtype_a, tla.arch.zN)
-        b_layout = tla.make_layout_with_tag((128, n_valid), dtype_b, tla.arch.nZ)
+        # Two L0 transfers share one L1 panel.
+        pair_k = tile_k // 2
+        pair_groups = pair_k // 32
+        a_shape = tla.make_shape(m_valid, pair_k)
+        b_shape = tla.make_shape(pair_k, n_valid)
+        sa_shape = tla.make_shape(m_valid, pair_groups)
+        sb_shape = tla.make_shape(pair_groups, n_valid)
+        a_layout = tla.make_layout_with_tag((m_valid, pair_k), dtype_a, tla.arch.zN)
+        b_layout = tla.make_layout_with_tag((pair_k, n_valid), dtype_b, tla.arch.nZ)
         a0 = tla.make_tensor(l0a, a_layout)
         a1 = tla.make_tensor(l0a + 256 * 128, a_layout)
         b0 = tla.make_tensor(l0b, b_layout)
-        b1 = tla.make_tensor(l0b + 128 * 192, b_layout)
+        b1 = tla.make_tensor(l0b + pair_k * tile_n, b_layout)
         tla.wait_flag(l0_free)
         tla.copy(a0, tla.get_tile(t_l1a, tla.make_coord(0, 0), a_shape),
                  scale=tla.get_tile(t_l1sa, tla.make_coord(0, 0), sa_shape))
@@ -275,19 +277,25 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
         tla.set_flag(l0_ready)
         if tla.const_expr(pair_free is not None):
             tla.wait_flag(pair_free)
-        tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, 128), a_shape),
-                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, 4), sa_shape))
-        tla.copy(b1, tla.get_tile(t_l1b, tla.make_coord(128, 0), b_shape),
-                 scale=tla.get_tile(t_l1sb, tla.make_coord(4, 0), sb_shape))
+        tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, pair_k), a_shape),
+                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, pair_groups), sa_shape))
+        tla.copy(b1, tla.get_tile(t_l1b, tla.make_coord(pair_k, 0), b_shape),
+                 scale=tla.get_tile(t_l1sb, tla.make_coord(pair_groups, 0), sb_shape))
         tla.set_flag(pair_ready)
         tla.set_flag(l1_free)
         tla.wait_flag(l0_ready)
-        tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k))
+        if tla.const_expr(unit_sync):
+            tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k), unit_flag=0b10)
+        else:
+            tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k))
         if tla.const_expr(pair_free is not None):
             # The next K panel can fill the first slot during the second MMA.
             tla.set_flag(l0_free)
         tla.wait_flag(pair_ready)
-        tla.mmad_mx(acc, a1, b1, init_c=False)
+        if tla.const_expr(unit_sync):
+            tla.mmad_mx(acc, a1, b1, init_c=False, unit_flag=0b11 if kk == first_k + k_tiles - 1 else 0b10)
+        else:
+            tla.mmad_mx(acc, a1, b1, init_c=False)
         if tla.const_expr(pair_free is not None):
             tla.set_flag(pair_free)
         else:
@@ -497,6 +505,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             tla.copy(full_a, gm_a)
             tla.copy(full_sa, gm_sa)
     stage_resident_a = resident_a or bulk_q is not None
+    preload_two = (len(next_head_weight) == 4) if tla.const_expr(next_head_weight is not None) else False
     if tla.const_expr(pinned_a):
         _mx_ltp_m32_heads(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2,
                           l0a, l0b, l0c, flags, first, cores, full_a, full_sa, chain)
@@ -536,7 +545,11 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             preloaded = (block != first) if tla.const_expr(next_head_weight is not None) else False
             if not preloaded:
                 tla.set_flag(l1_0)
-            tla.set_flag(l1_1)
+            if tla.const_expr(preload_two):
+                if not preloaded:
+                    tla.set_flag(l1_1)
+            else:
+                tla.set_flag(l1_1)
             tla.set_flag(l0_avail)
             if tla.const_expr(pair_free is not None):
                 tla.set_flag(pair_free)
@@ -556,7 +569,11 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                             _load_q_region(gm_a, gm_sa, bulk_q[0], bulk_q[1], 256, 512)
                         elif block == first and local_k == 2:
                             _load_q_region(gm_a, gm_sa, bulk_q[2], bulk_q[3], 768, 768)
-                    if local_k + 1 < k_tiles:
+                    if tla.const_expr(preload_two):
+                        load_odd = local_k + 1 < k_tiles and not (preloaded and local_k == 0)
+                    else:
+                        load_odd = local_k + 1 < k_tiles
+                    if load_odd:
                         _mx_stage_load(
                             gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, block_row, block_col, nxt, sk, ab1, l1_1, stage_resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row
                         )
@@ -578,10 +595,22 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                     if tla.const_expr(chain is not None and (c1v1 or tile_m >= 128)):
                         if early_absorb and local_k == k_tiles - 1:
                             _prefetch_first_absorb_weight(chain[0], chain[3], block_col, l1_0, chain[7][0], tile_m == 256 or absorb_slot != 0, tile_n - _KR)
-                    _mx_stage_math(
-                        gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, acc,
-                        block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready, pair_free, bulk_q=bulk_q,
-                    )
+                    if tla.const_expr(preload_two):
+                        if preloaded and local_k == 1:
+                            _mx_stage_math(
+                                gm_a, gm_b, gm_sa, gm_sb, l1a2, next_head_weight[2], l1sa2, next_head_weight[3], l0a, l0b, acc,
+                                block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready, pair_free, bulk_q=bulk_q,
+                            )
+                        else:
+                            _mx_stage_math(
+                                gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, acc,
+                                block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready, pair_free, bulk_q=bulk_q,
+                            )
+                    else:
+                        _mx_stage_math(
+                            gm_a, gm_b, gm_sa, gm_sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, acc,
+                            block_row, block_col, kk, k_tiles, sk, ab1, l1_1, l0_ready, l0_avail, resident_a, full_a, full_sa, tile_k, tile_n, chain is None, first_k, tile_m, inner_k, cache_first_panels, pair_ready, pair_free, bulk_q=bulk_q,
+                        )
             if not early_absorb:
                 tla.wait_flag(l1_0)
             tla.wait_flag(l1_1)
@@ -616,7 +645,7 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
                     _head_ready(ready[2], c1v1)
                 # MTE2 can fetch the absorption weight while FIX writes this head.
                 more_heads = block + cores < blocks
-                prefetch = (gm_b, gm_sb, block_col + cores, next_head_weight, ab0, tile_n) if tla.const_expr(next_head_weight is not None) else None
+                prefetch = (gm_b, gm_sb, block_col + cores, next_head_weight, ab0, tile_n, ab1) if tla.const_expr(next_head_weight is not None) else None
                 if tla.const_expr(tile_m == 256 or absorb_slot != 0):
                     _absorb_qc_m256(
                         qc, query_weight, query, b1, b1_next, a0, b0, l0c + absorb_slot, bf_flags,
@@ -634,9 +663,9 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
 
 
 @tla.jit
-def _load_next_head_weight(weight, scale, head, l1, ready, cols=256):
-    tile = tla.tile_view(weight, tla.make_shape(256, cols), tla.make_coord(0, head))
-    scale_tile = tla.tile_view(scale, tla.make_shape(8, cols), tla.make_coord(0, head))
+def _load_next_head_weight(weight, scale, head, l1, ready, cols=256, k_slot=0):
+    tile = tla.tile_view(weight, tla.make_shape(256, cols), tla.make_coord(k_slot, head))
+    scale_tile = tla.tile_view(scale, tla.make_shape(8, cols), tla.make_coord(k_slot, head))
     tag = tla.arch.nZ if tile.layout_tag in ("ColumnMajor", "nZ") else tla.arch.zN
     b = tla.make_tensor_like(l1[0], tile, tag)
     sb = tla.make_tensor_like(l1[1], scale_tile, tla.arch.nNMxScale)
@@ -770,6 +799,9 @@ def _absorb_qc_m256(qc, weight, query, l1b0, l1b1, l0a, l0b, l0c, flags, head, q
     if tla.const_expr(prefetch is not None):
         if more_heads:
             _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4], prefetch[5])
+            if tla.const_expr(len(prefetch[3]) == 4):
+                second = (prefetch[3][2], prefetch[3][3])
+                _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], second, prefetch[6], prefetch[5], 1)
     tla.wait_flag(qc_ready)
     a = tla.make_tensor_like(l0a, qc, tla.arch.zN)
     tla.copy(a, qc)
@@ -1431,20 +1463,23 @@ def _mla_prolog_kernel(
     )
     long_d192 = d192_split and 512 <= token_x.origin_shape[0] <= 8192
     reuse_d192 = long_d192 or decode_d192
+    decode_tuned = decode_d192 and token_x.origin_shape[0] > 64
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
-    l1a = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
+    l1a = tla.allocate(3 * 256 * 256 if long_d192 else 4 * 128 * 256 if (decode_d192 and token_x.origin_shape[0] > 64) else _TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(896 * _TN if coarse_cq else 512 * (256 if short_d192 else (192 if wide_input else _TN)), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
-    l1sa = tla.allocate(_TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+    l1sa = tla.allocate(3 * 256 * 8 if long_d192 else 4 * 128 * 8 if (decode_d192 and token_x.origin_shape[0] > 64) else _TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l1sb = tla.allocate(28 * _TN if coarse_cq else 16 * (256 if short_d192 else (192 if wide_input else _TN)), tla.Float8E8M0, tla.AddressSpace.l1, 512)
-    l1a2 = tla.allocate(_TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
+    l1a2 = tla.allocate(2 * 256 * 256 if long_d192 else 3 * 128 * 256 if (decode_d192 and token_x.origin_shape[0] > 64) else _TM * 896 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 512, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
     l1b2 = tla.allocate(896 * _TN if coarse_cq else 512 * (256 if short_d192 else (192 if wide_input else _TN)), token_x.ptr.dtype, tla.AddressSpace.l1, 512)
-    l1sa2 = tla.allocate(_TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+    l1sa2 = tla.allocate(2 * 256 * 8 if long_d192 else 3 * 128 * 8 if (decode_d192 and token_x.origin_shape[0] > 64) else _TM * 28 if coarse_cq else (input_m if (wide_input or ltp_ring) else _TM) * 16, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l1sb2 = tla.allocate(28 * _TN if coarse_cq else 16 * (256 if short_d192 else (192 if wide_input else _TN)), tla.Float8E8M0, tla.AddressSpace.l1, 512)
     if tla.const_expr(coarse_cq and staged_heads and ltp_m <= 32):
         small_q, small_q_scale = l1a + 64 * 1024, l1sa + 2048
     elif tla.const_expr(coarse_cq and staged_heads and ltp_m == 64):
         small_q, small_q_scale = l1a2, l1sa2
     elif tla.const_expr(wide_input or coarse_cq or ltp_ring):
+        small_q, small_q_scale = l1a, l1sa
+    elif tla.const_expr(long_d192 or (decode_d192 and token_x.origin_shape[0] > 64)):
         small_q, small_q_scale = l1a, l1sa
     elif tla.const_expr(short_d192):
         small_q = tla.allocate(16 * 2048, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
@@ -1468,7 +1503,10 @@ def _mla_prolog_kernel(
     else:
         absorb_k = 192 if reuse_d192 else _TK
         l1a_f = tla.allocate(_TM * absorb_k, tla.BFloat16, tla.AddressSpace.l1, 512)
-        l1b_f = tla.allocate(_TN * (2 * _TK - absorb_k), tla.BFloat16, tla.AddressSpace.l1, 512)
+        if tla.const_expr(long_d192):
+            l1b_f = tla.recast_ptr(l1b, dtype=tla.BFloat16)
+        else:
+            l1b_f = tla.allocate(_TN * (2 * _TK - absorb_k), tla.BFloat16, tla.AddressSpace.l1, 512)
     l0a_f = tla.recast_ptr(l0a, dtype=tla.BFloat16)
     l0b_f = tla.recast_ptr(l0b, dtype=tla.BFloat16)
     pack = tla.make_tensor(
@@ -1591,11 +1629,11 @@ def _mla_prolog_kernel(
         )
     else:
         absorb_events = None
-    if tla.const_expr(staged_heads and ltp_m >= 128):
+    if tla.const_expr(staged_heads and ltp_m >= 128 or decode_tuned or long_d192):
         up_second = tla.flag("up_second_l0_ready", tla.pipes.MTE1, tla.pipes.CUBE)
     else:
         up_second = None
-    if tla.const_expr(staged_heads and ltp_m == 128):
+    if tla.const_expr(staged_heads and ltp_m == 128 or decode_tuned or long_d192):
         up_second_free = tla.flag("up_second_l0_free", tla.pipes.CUBE, tla.pipes.MTE1)
     else:
         up_second_free = None
@@ -1618,6 +1656,7 @@ def _mla_prolog_kernel(
                 token_x, weight_dq, scale_x, scale_dq, mm1,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx1, 0, False, small_q, small_q_scale, 256, 256, tile_m=256,
+                pair_ready=up_second, pair_free=up_second_free,
             )
         else:
             cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * ((mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n)
@@ -1628,6 +1667,8 @@ def _mla_prolog_kernel(
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
                 split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
+                pair_ready=up_second if decode_tuned else None,
+                pair_free=up_second_free if decode_tuned else None,
             )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
@@ -1640,6 +1681,7 @@ def _mla_prolog_kernel(
                 token_x, weight_dkv, scale_x, scale_dkv, mm2,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx2, cq_tiles, False, small_q, small_q_scale, 256, 192, tile_m=256,
+                pair_ready=up_second, pair_free=up_second_free,
             )
         elif tla.const_expr(split_cq or input_m == 256):
             _mx_tiles(
@@ -1649,7 +1691,9 @@ def _mla_prolog_kernel(
                 split_k=split_cq, tile_m=input_m, inner_k=256 if wide_input else 0,
             )
         else:
-            _mx_tiles(token_x, weight_dkv, scale_x, scale_dkv, mm2, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx2, cq_tiles, False, small_q, small_q_scale, 512)
+            _mx_tiles(token_x, weight_dkv, scale_x, scale_dkv, mm2, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx2, cq_tiles, False, small_q, small_q_scale, 512,
+                      pair_ready=up_second if decode_tuned else None,
+                      pair_free=up_second_free if decode_d192 else None)
         if tla.const_expr(not publish_cq):
             tla.sync_all()
         tla.sync_all()
@@ -1674,6 +1718,11 @@ def _mla_prolog_kernel(
             next_weight_scope = coarse_cq and query.origin_shape[1] == 96 * 576
             if tla.const_expr(next_weight_scope and token_x.origin_shape[0] == 128):
                 # Bulk Qnorm uses the A buffers, leaving the tail after Wuk free.
+                next_weights = (
+                    l1b2 + 64 * 1024, l1sb2 + 8 * 192,
+                    l1b + 64 * 1024, l1sb + 8 * 192,
+                )
+            elif tla.const_expr(next_weight_scope and token_x.origin_shape[0] == 64):
                 next_weights = (l1b2 + 64 * 1024, l1sb2 + 8 * 192)
             elif tla.const_expr(next_weight_scope and token_x.origin_shape[0] == 96):
                 # The B tail holds two Qnorm panels on this path.
@@ -1715,6 +1764,25 @@ def _mla_prolog_kernel(
                 ),
                 tile_m=dcp_m, c1v1=c1v1, absorb_events=absorb_events,
             )
+        elif tla.const_expr(decode_tuned):
+            next_decode_weight = (
+                tla.allocate(256 * 256, token_x.ptr.dtype, tla.AddressSpace.l1, 512),
+                tla.allocate(8 * 256, tla.Float8E8M0, tla.AddressSpace.l1, 512),
+            )
+            _mx_tiles(
+                query_norm, weight_uq, scale_mx, scale_uq, mm3,
+                l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
+                mx3, 0, query_norm.origin_shape[0] <= 64, small_q, small_q_scale, 256, 256,
+                (
+                    weight_uk, query, l1a_f, tla.recast_ptr(l1b, dtype=tla.BFloat16),
+                    tla.recast_ptr(l1b2, dtype=tla.BFloat16),
+                    l0a_f, l0b_f, bf, ready, mad_done, fix_done, b_next_ready, retire,
+                ),
+                tile_m=_TM, next_head_weight=next_decode_weight,
+                cache_first_panels=5,
+                pair_ready=up_second,
+                pair_free=up_second_free,
+            )
         elif tla.const_expr(decode_d192):
             _mx_tiles(
                 query_norm, weight_uq, scale_mx, scale_uq, mm3,
@@ -1733,6 +1801,7 @@ def _mla_prolog_kernel(
                     query_norm, weight_uq, scale_mx, scale_uq, mm3,
                     l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                     mx3, 0, False, small_q, small_q_scale, 256, 256, tile_m=256,
+                    pair_ready=up_second, pair_free=up_second_free, cache_first_panels=3,
                 )
             elif query_norm.origin_shape[0] <= 64 and query_norm.origin_shape[1] <= 2048 and query_norm.origin_shape[1] % 256 == 0:
                 _mx_tiles(query_norm, weight_uq, scale_mx, scale_uq, mm3, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx3, 0, True, small_q, small_q_scale, 256)
