@@ -103,11 +103,8 @@ def _weight_binding(weight, k, n, layout):
                 raise RuntimeError("NZ weight requires a zero-copy DLPack view")
         elif tuple(weight.shape) != (n // 32, k // 16, 16, 32) or not weight.is_contiguous():
             raise ValueError("packed NZ weight must be contiguous with shape (N/32, K/16, 16, 32)")
-        packed = raw.as_strided((16, k // 16, 32, n // 32), (32, 512, 1, k * 32))
-        return from_dlpack(
-            packed, layout_tag=tla.arch.zN, origin_shape=(k, n),
-            element_type=tla.Float8E4M3FN,
-        ).mark_layout_dynamic()
+        packed = raw.as_strided((n // 32, k * 32), (k * 32, 1))
+        return from_dlpack(packed, layout_tag=tla.arch.RowMajor, element_type=tla.Float8E4M3FN)
 
     return _cached(weight, "mx_weight_nz", bind_nz)
 
@@ -1456,6 +1453,20 @@ def _rotate_owned_head(mm3, sin, cos, query_rope, ub_fp, ub_trig, head, vectors,
         tla.pipe_barrier(tla.pipes.ALL)
 
 
+@tla.jit
+def _nz_from_storage(storage):
+    k = storage.origin_shape[1] // 32
+    n = storage.origin_shape[0] * 32
+    return tla.make_tensor(
+        storage.ptr,
+        tla.make_layout(
+            tla.make_shape((16, k // 16), (32, n // 32)),
+            tla.make_stride((32, 512), (1, k * 32)),
+            origin_shape=tla.make_shape(k, n), layoutTag=tla.arch.zN,
+        ),
+    )
+
+
 def _mla_prolog_kernel(
     token_x: tla.Tensor,
     weight_dq: tla.Tensor,
@@ -1493,7 +1504,12 @@ def _mla_prolog_kernel(
     coarse_cq: tla.Constexpr[bool],
     short_d192: tla.Constexpr[bool],
     decode_d192: tla.Constexpr[bool],
+    packed_nz: tla.Constexpr[bool],
 ) -> None:
+    if tla.const_expr(packed_nz):
+        weight_dq = _nz_from_storage(weight_dq)
+        weight_dkv = _nz_from_storage(weight_dkv)
+        weight_uq = _nz_from_storage(weight_uq)
     vectors = 1 if c1v1 else 2
     d192_split = (
         token_x.origin_shape[1] == 6144
@@ -2163,7 +2179,7 @@ def run(
     artifact = _COMPILED.get(launch_key)
     if artifact is None:
         kernel = mla_prolog_kernel_c1v1 if c1v1 else mla_prolog_kernel
-        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, decode_d192, options="--npu-arch 3510")
+        artifact = tla.compile(kernel, *bound, staged_heads, split_cq, dcp_m, input_m, c1v1, ltp_m, ltp_ring, cq_tile_n, coarse_cq, short_d192, decode_d192, bool(weight_layout), options="--npu-arch 3510")
         _COMPILED[launch_key] = artifact
     artifact(*bound, block_num=block_num)
     torch.npu.synchronize(device)
