@@ -29,6 +29,7 @@ _GENERIC, _DCP, _LTP, _D192 = range(4)
 _COMPILED = {}
 _WORK = {}
 _BOUND = {}
+_MODEL_VIEWS = {}
 _RUN_LOCK = RLock()
 _PLAN = None
 
@@ -104,11 +105,36 @@ def _static_fp8(buf):
     return _static(buf.view(torch.uint8), tla.Float8E4M3FN, origin_shape=tuple(buf.shape))
 
 
+def _model_view(buf, role, build):
+    """Reuse only zero-copy weight and gamma views across token lengths and layers."""
+    if not buf.is_contiguous():
+        return build(buf)
+    key = (role, id(buf))
+    version = None if torch.is_inference(buf) else buf._version
+    stamp = (buf.data_ptr(), buf.shape, buf.stride(), buf.dtype, buf.device,
+             torch_npu.get_npu_format(buf), version)
+    found = _MODEL_VIEWS.get(key)
+    if found is not None and found[0]() is buf and found[1] == stamp:
+        return found[2]
+
+    def release(ref):
+        with _RUN_LOCK:
+            entry = _MODEL_VIEWS.get(key)
+            if entry is not None and entry[0] is ref:
+                del _MODEL_VIEWS[key]
+
+    # DLPack retains its producer. Detach the view so the cache does not own
+    # the original tensor and its weakref can expire when a layer is unloaded.
+    view = build(buf.detach())
+    _MODEL_VIEWS[key] = (weakref.ref(buf, release), stamp, view)
+    return view
+
+
 def _weight_binding(weight, k, n, layout):
     if not layout:
-        return _cached(weight, "fp8", lambda: _static_fp8(weight))
+        return _model_view(weight, "weight_nd", _static_fp8)
 
-    def bind_nz():
+    def bind_nz(weight):
         raw = weight.view(torch.uint8)
         if weight.ndim == 2:
             if torch_npu.get_npu_format(weight) != 29 or tuple(weight.shape) != (k, n):
@@ -121,7 +147,7 @@ def _weight_binding(weight, k, n, layout):
         packed = raw.as_strided((n // 32, k * 32), (k * 32, 1))
         return from_dlpack(packed, layout_tag=tla.arch.RowMajor, element_type=tla.Float8E4M3FN)
 
-    return _cached(weight, "mx_weight_nz", bind_nz)
+    return _model_view(weight, ("weight_nz", k, n), bind_nz)
 
 
 _SCALE = {}
@@ -2085,7 +2111,6 @@ def run(
         query_rope = torch.empty((tokens, heads, _KR), dtype=torch.bfloat16, device=device)
         rope_out = query_rope.view(tokens, heads * _KR)
     query_flat = query.view(tokens, heads * query.shape[-1])
-    weight_flat = weight_uk.reshape(heads * head_dim, kv_dim)
     scalars = _ws("scalars", (8,), torch.float32, device)
     params = torch.tensor(
         [float(eps_cq), float(eps_ckv), float(qc_qr_scale), float(kc_scale), 1.0 / low_rank, 1.0 / _KV, 0, 0],
@@ -2109,13 +2134,13 @@ def run(
         _weight_binding(weight_dq, hidden, low_rank, weight_layout),
         _weight_binding(weight_dkv_kr, hidden, _KV + _KR, weight_layout),
         _weight_binding(weight_uq_qr, low_rank, heads * (head_dim + _KR), weight_layout),
-        _cached(weight_flat, "nd", lambda: _static(weight_flat)),
+        _model_view(weight_uk, "uk", lambda t: _static(t.reshape(heads * head_dim, kv_dim))),
         _scale_binding(scale_x, "a", _prepare_scale_a),
         _scale_binding(scale_w_dq, "bdq", _prepare_scale_b),
         _scale_binding(scale_w_dkv_kr, "bdkv", _prepare_scale_b),
         _scale_binding(scale_w_uq_qr, "buq", _prepare_scale_b),
-        _cached(gamma_cq, "nd", lambda: _static(gamma_cq)),
-        _cached(gamma_ckv, "nd", lambda: _static(gamma_ckv)),
+        _model_view(gamma_cq, "gamma", _static),
+        _model_view(gamma_ckv, "gamma", _static),
         _cached(rope_sin, "nd", lambda: _static(rope_sin.contiguous()[:1])),
         _cached(rope_cos, "nd", lambda: _static(rope_cos.contiguous()[:1])),
         _cached(index32, "nd", lambda: _static(index32[:1])),
