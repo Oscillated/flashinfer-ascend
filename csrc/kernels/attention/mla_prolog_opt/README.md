@@ -17,81 +17,84 @@
 
 ## 功能说明
 
-- **算子功能**　用于推理场景下的多头潜在注意力（Multi-Head Latent Attention，MLA）前处理。对输入 `token_x` 进行两路投影。
-  - Query 路径对输入做下投影和 RMSNorm，再做 MXFP8 动态量化，得到各头共享的 `query_norm` 及其反量化因子。上投影后，每个头分别计算吸收 Key 上投影权重后的 $q^N$ 和经过旋转位置编码（RoPE）的 $q^R$。
-  - Key 路径计算压缩表示 $c^{KV}$ 和旋转位置编码 $k^R$。将 $c^{KV}$ 分组量化后，按 `cache_index` 将量化值、$k^R$ 和反量化因子写入同一 KV Cache 槽位。
+### 算子功能
 
-- **计算公式**
+用于推理场景下的多头潜在注意力（Multi-Head Latent Attention，MLA）前处理。对输入 `token_x` 进行两路投影。
 
-  令 $x$ 表示输入，$T$ 表示 token 数，$N$ 表示头数，$D$ 表示每头吸收前的 Query NoPE 维度。下式的 $\mathrm{MX}(A,W)$ 表示带反量化因子的矩阵乘。激活和权重分别沿 K 轴每 32 个元素共享一个 E8M0 因子，使用 FP32 累加。记 $g(k)=\lfloor k/32\rfloor$，$S_A$ 和 $S_W$ 分别为解码后的激活和权重因子。
+- Query 路径对输入做下投影和 RMSNorm，再做 MXFP8 动态量化，得到各头共享的 `query_norm` 及其反量化因子。上投影后，每个头分别计算吸收 Key 上投影权重后的 $q^N$ 和经过旋转位置编码（RoPE）的 $q^R$。
+- Key 路径计算压缩表示 $c^{KV}$ 和旋转位置编码 $k^R$。将 $c^{KV}$ 分组量化后，按 `cache_index` 将量化值、旋转后的 Key 和反量化因子写入同一 KV Cache 槽位。
 
-  $$
-  \mathrm{MX}(A,W)_{t,o}=\sum_{k=0}^{K-1}(A_{t,k}S_{A,t,g(k)})(W_{k,o}S_{W,o,g(k)}).
-  $$
+### 计算公式
 
-  **RMSNorm 和 FP8 量化**。对长度为 L 的向量 z，归一化和按因子 s 量化的计算公式为
+输入记为 $x$，其中 token 数为 $T$，头数为 $N$，每头吸收前的 Query NoPE 维度为 $D$。下式的 $\mathrm{MX}(A,W)$ 表示带反量化因子的矩阵乘。激活和权重分别沿 K 轴每 32 个元素共享一个 E8M0 因子，使用 FP32 累加。记 $g(k)=\lfloor k/32\rfloor$，用 $S_A$ 和 $S_W$ 分别表示解码后的激活和权重因子。
 
-  $$
-  \begin{aligned}
-  \mathrm{RMSNorm}(z,\gamma,\epsilon)_i &=
-  \frac{z_i\gamma_i}{\sqrt{\frac{1}{L}\sum_{j=0}^{L-1}z_j^2+\epsilon}},\\
-  \mathrm{Q8}(z,s)&=\mathrm{E4M3FN}\bigl(\mathrm{clip}(z/s,-448,448)\bigr).
-  \end{aligned}
-  $$
+```math
+\mathrm{MX}(A,W)_{t,o}=\sum_{k=0}^{K-1}(A_{t,k}S_{A,t,g(k)})(W_{k,o}S_{W,o,g(k)}).
+```
 
-  **Query 下投影及归一化（MM1）**。$\alpha_q$ 对应 `qc_qr_scale`。
+**RMSNorm 和 FP8 量化**。对长度为 L 的向量 z，归一化和按因子 s 量化的计算公式为
 
-  $$
-  c^Q=\alpha_q\,\mathrm{RMSNorm}\bigl(\mathrm{MX}(x,W^{DQ}),\gamma_{cq},\epsilon_{cq}\bigr).
-  $$
+```math
+\begin{aligned}
+\mathrm{RMSNorm}(z,\gamma,\epsilon)_i &=
+\frac{z_i\gamma_i}{\sqrt{\frac{1}{L}\sum_{j=0}^{L-1}z_j^2+\epsilon}},\\
+\mathrm{Q8}(z,s)&=\mathrm{E4M3FN}\bigl(\mathrm{clip}(z/s,-448,448)\bigr).
+\end{aligned}
+```
 
-  **Query Norm 及其反量化因子**。对 FP32 的 $c^Q$ 逐行按 32 个通道分组。组 G 的最大绝对值为 $a_G$，非零组按下式计算。全零组的量化值和因子编码均置零。
+**Query 下投影及归一化（MM1）**。尺度校正因子 $\alpha_q$ 对应 `qc_qr_scale`。
 
-  $$
-  a_G=\max_{i\in G}|c^Q_i|,\qquad
-  s^Q_G=2^{\lfloor\log_2 a_G\rfloor-8},\qquad
-  \widehat c^Q_G=\mathrm{Q8}(c^Q_G,s^Q_G).
-  $$
+```math
+c^Q=\alpha_q\,\mathrm{RMSNorm}\bigl(\mathrm{MX}(x,W^{DQ}),\gamma_{cq},\epsilon_{cq}\bigr).
+```
 
-  **Query 上投影与权重吸收（MM3、MM4）**。MM3 使用 $\widehat c^Q$ 及 $s^Q$ 进行投影。将结果按头拆分，前 D 维为 $q^C$，后 64 维为 $q^{R_0}$。
+**Query Norm 及其反量化因子**。对 FP32 的 $c^Q$ 逐行按 32 个通道分组。组 G 的最大绝对值为 $a_G$，非零组按下式计算。全零组的量化值和因子编码均置零。
 
-  $$
-  [q^C,q^{R_0}]=\mathrm{reshape}_{T,N,D+64}
-  \left(\mathrm{BF16}\left(\mathrm{MX}(\widehat c^Q,W^{UQ,QR})\right)\right).
-  $$
+```math
+a_G=\max_{i\in G}|c^Q_i|,\qquad
+s^Q_G=2^{\lfloor\log_2 a_G\rfloor-8},\qquad
+\widehat c^Q_G=\mathrm{Q8}(c^Q_G,s^Q_G).
+```
 
-  对第 t 个 token 的第 n 个头，MM4 将 $W^{UK}_n$ 乘到 Query 侧，另一路计算 RoPE。
+**Query 上投影与权重吸收（MM3、MM4）**。MM3 使用 $\widehat c^Q$ 及 $s^Q$ 进行投影。将结果按头拆分，前 D 维为 $q^C$，后 64 维为 $q^{R_0}$。
 
-  $$
-  q^N_{t,n}=\mathrm{BF16}(q^C_{t,n}W^{UK}_n),\qquad
-  q^R_{t,n}=\mathrm{BF16}(\mathrm{RoPE}_t(q^{R_0}_{t,n})).
-  $$
+```math
+[q^C,q^{R_0}]=\mathrm{reshape}_{T,N,D+64}
+\left(\mathrm{BF16}\left(\mathrm{MX}(\widehat c^Q,W^{UQ,QR})\right)\right).
+```
 
-  **Key 下投影、归一化及位置编码（MM2）**。投影结果沿末轴拆成 512 维与 64 维。$\alpha_{kv}$ 对应 `kc_scale`，仅作用于前 512 维的归一化结果。
+对第 t 个 token 的第 n 个头，MM4 将 $W^{UK}_n$ 乘到 Query 侧，另一路计算 RoPE。
 
-  $$
-  \begin{aligned}
-  [v,k^{R_0}] &= \mathrm{MX}(x,W^{DKV,KR}),\\
-  c^{KV} &= \alpha_{kv}\,\mathrm{RMSNorm}(v,\gamma_{ckv},\epsilon_{ckv}),\\
-  k^R_t &= \mathrm{BF16}(\mathrm{RoPE}_t(k^{R_0}_t)).
-  \end{aligned}
-  $$
+```math
+q^N_{t,n}=\mathrm{BF16}(q^C_{t,n}W^{UK}_n),\qquad
+q^R_{t,n}=\mathrm{BF16}(\mathrm{RoPE}_t(q^{R_0}_{t,n})).
+```
 
-  **KV Cache 量化**。将每行 $c^{KV}$ 分成 4 组，每组 128 个元素。按组计算 FLOAT 类型的反量化因子 $s^{KV}_G$ 和压缩 KV 的量化值 $k^C_G$。
+**Key 下投影、归一化及位置编码（MM2）**。投影结果沿末轴拆成 512 维与 64 维。尺度校正因子 $\alpha_{kv}$ 对应 `kc_scale`，仅作用于前 512 维的归一化结果。
 
-  $$
-  s^{KV}_G=\frac{\max(10^{-4},\max_{i\in G}|c^{KV}_i|)}{448},\qquad
-  k^C_G=\mathrm{Q8}(c^{KV}_G,s^{KV}_G).
-  $$
+```math
+\begin{aligned}
+[v,k^{R_0}] &= \mathrm{MX}(x,W^{DKV,KR}),\\
+c^{KV} &= \alpha_{kv}\,\mathrm{RMSNorm}(v,\gamma_{ckv},\epsilon_{ckv}),\\
+k^R_t &= \mathrm{BF16}(\mathrm{RoPE}_t(k^{R_0}_t)).
+\end{aligned}
+```
 
-  **旋转位置编码**。Query 和 Key 均按偶、奇通道配对，以 FP32 计算并将结果按前后半区排列。令 $C$、$S$ 分别表示 `rope_cos`、`rope_sin`，对 $0\le j<32$ 有
+**KV Cache 量化**。将每行 $c^{KV}$ 分成 4 组，每组 128 个元素。按组计算 FLOAT 类型的反量化因子 $s^{KV}_G$ 和压缩 KV 的量化值 $k^C_G$。
 
-  $$
-  \begin{aligned}
-  \mathrm{RoPE}_t(z)_j &= z_{2j}C_{t,j}-z_{2j+1}S_{t,j},\\
-  \mathrm{RoPE}_t(z)_{j+32} &= z_{2j}S_{t,j+32}+z_{2j+1}C_{t,j+32}.
-  \end{aligned}
-  $$
+```math
+s^{KV}_G=\frac{\max(10^{-4},\max_{i\in G}|c^{KV}_i|)}{448},\qquad
+k^C_G=\mathrm{Q8}(c^{KV}_G,s^{KV}_G).
+```
+
+**旋转位置编码**。Query 和 Key 均按偶、奇通道配对，以 FP32 计算并将结果按前后半区排列。令 $C$ 和 $S$ 分别表示 `rope_cos`、`rope_sin`，对 $0\le j\lt 32$ 有
+
+```math
+\begin{aligned}
+\mathrm{RoPE}_t(z)_j &= z_{2j}C_{t,j}-z_{2j+1}S_{t,j},\\
+\mathrm{RoPE}_t(z)_{j+32} &= z_{2j}S_{t,j+32}+z_{2j+1}C_{t,j+32}.
+\end{aligned}
+```
 
 ## 参数说明
 
@@ -99,13 +102,13 @@
 
 | 参数名 | 输入/输出/属性 | 描述 | 数据类型 | 数据格式 |
 | --- | --- | --- | --- | --- |
-| `token_x` | 输入 | 计算 Query 和 Key 的输入 $x$，Shape 为 `(T,H)`。 | FLOAT8_E4M3FN | ND |
-| `weight_dq` | 输入 | Query 下投影权重 $W^{DQ}$，Shape 为 `(H,R)`。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
-| `weight_uq_qr` | 输入 | Query 上投影与位置编码的联合权重 $W^{UQ,QR}$，Shape 为 `(R,U)`。每头依次占 D 列和 64 列。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
-| `weight_uk` | 输入 | 吸收到 Query 侧的 Key 上投影权重 $W^{UK}$，Shape 为 `(N,D,512)`。 | BFLOAT16 | ND |
-| `weight_dkv_kr` | 输入 | KV 下投影与 Key 位置编码的联合权重 $W^{DKV,KR}$，Shape 为 `(H,576)`。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
-| `gamma_cq` | 输入 | 计算 $c^Q$ 的 RMSNorm 权重 $\gamma_{cq}$，Shape 为 `(R,)`。 | BFLOAT16 | ND |
-| `gamma_ckv` | 输入 | 计算 $c^{KV}$ 的 RMSNorm 权重 $\gamma_{ckv}$，Shape 为 `(512,)`。 | BFLOAT16 | ND |
+| `token_x` | 输入 | 计算 Query 和 Key 的输入 *x*，Shape 为 `(T,H)`。 | FLOAT8_E4M3FN | ND |
+| `weight_dq` | 输入 | Query 下投影权重 *W*<sup>DQ</sup>，Shape 为 `(H,R)`。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
+| `weight_uq_qr` | 输入 | Query 上投影与位置编码的联合权重 *W*<sup>UQ,QR</sup>，Shape 为 `(R,U)`。每头依次占 D 列和 64 列。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
+| `weight_uk` | 输入 | 吸收到 Query 侧的 Key 上投影权重 *W*<sup>UK</sup>，Shape 为 `(N,D,512)`。 | BFLOAT16 | ND |
+| `weight_dkv_kr` | 输入 | KV 下投影与 Key 位置编码的联合权重 *W*<sup>DKV,KR</sup>，Shape 为 `(H,576)`。 | FLOAT8_E4M3FN | ND、FRACTAL_NZ |
+| `gamma_cq` | 输入 | 计算 *c*<sup>Q</sup> 的 RMSNorm 权重 *γ*<sub>cq</sub>，Shape 为 `(R,)`。 | BFLOAT16 | ND |
+| `gamma_ckv` | 输入 | 计算 *c*<sup>KV</sup> 的 RMSNorm 权重 *γ*<sub>ckv</sub>，Shape 为 `(512,)`。 | BFLOAT16 | ND |
 | `rope_sin` | 输入 | 旋转位置编码的正弦参数，Shape 为 `(T,64)`，各头共享。 | BFLOAT16 | ND |
 | `rope_cos` | 输入 | 旋转位置编码的余弦参数，Shape 为 `(T,64)`，各头共享。 | BFLOAT16 | ND |
 | `kv_cache` | 输入/输出 | 分页存储的 KV Cache，Shape 为 `(P,S,1,656)`。按槽位原地更新并返回原张量。 | FLOAT8_E4M3FN | ND |
@@ -115,18 +118,18 @@
 | `scale_w_dq` | 输入 | `weight_dq` 的反量化因子，Shape 为 `(R,H/32)`。 | FLOAT8_E8M0 | ND |
 | `scale_w_uq_qr` | 输入 | `weight_uq_qr` 的反量化因子，Shape 为 `(U,R/32)`。 | FLOAT8_E8M0 | ND |
 | `scale_w_dkv_kr` | 输入 | `weight_dkv_kr` 的反量化因子，Shape 为 `(576,H/32)`。 | FLOAT8_E8M0 | ND |
-| `eps_cq` | 属性 | 计算 $c^Q$ 的 RMSNorm 精度补偿项 $\epsilon_{cq}$。 | FLOAT | - |
-| `eps_ckv` | 属性 | 计算 $c^{KV}$ 的 RMSNorm 精度补偿项 $\epsilon_{ckv}$。 | FLOAT | - |
-| `qc_qr_scale` | 属性 | Query 归一化后的尺度校正因子 $\alpha_q$，在 MXFP8 量化前生效。 | FLOAT | - |
-| `kc_scale` | 属性 | 压缩 KV 归一化后的尺度校正因子 $\alpha_{kv}$，不作用于 $k^R$。 | FLOAT | - |
+| `eps_cq` | 属性 | 计算 *c*<sup>Q</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>cq</sub>。 | FLOAT | - |
+| `eps_ckv` | 属性 | 计算 *c*<sup>KV</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>ckv</sub>。 | FLOAT | - |
+| `qc_qr_scale` | 属性 | Query 归一化后的尺度校正因子 *α*<sub>q</sub>，在 MXFP8 量化前生效。 | FLOAT | - |
+| `kc_scale` | 属性 | 压缩 KV 归一化后的尺度校正因子 *α*<sub>kv</sub>，不作用于 *k*<sup>R</sup>。 | FLOAT | - |
 | `query_layout` | 属性 | Query 输出布局。`0` 表示分开输出，`1` 表示沿末轴合并输出。 | INT | - |
 | `weight_layout` | 属性 | 三路 MXFP8 权重的存储格式。`0` 表示 ND，`1` 表示 FRACTAL_NZ。 | INT | - |
 | `compile_only` | 可选属性 | 仅支持关键字传参，默认为 `False`。传入 `True` 时仅准备编译产物，返回 `None`。 | BOOL | - |
-| `query` | 输出 | 分开输出时为 $q^N$，Shape 为 `(T,N,512)`。合并输出时为 $[q^N,q^R]$，Shape 为 `(T,N,576)`。 | BFLOAT16 | ND |
-| `query_rope` | 输出 | 分开输出时为 $q^R$，Shape 为 `(T,N,64)`。合并输出时 Shape 为 `(0,)`。 | BFLOAT16 | ND |
+| `query` | 输出 | 分开输出时为 *q*<sup>N</sup>，Shape 为 `(T,N,512)`。合并输出时为 [*q*<sup>N</sup>, *q*<sup>R</sup>]，Shape 为 `(T,N,576)`。 | BFLOAT16 | ND |
+| `query_rope` | 输出 | 分开输出时为 *q*<sup>R</sup>，Shape 为 `(T,N,64)`。合并输出时 Shape 为 `(0,)`。 | BFLOAT16 | ND |
 | `dequant_scale_q_nope` | 输出 | Query 以 BFLOAT16 输出，无需反量化，返回 Shape 为 `(0,)` 的空张量。 | FLOAT | ND |
-| `query_norm` | 输出 | 量化后的 $\widehat c^Q$，同时用于 Query 上投影，Shape 为 `(T,R)`。 | FLOAT8_E4M3FN | ND |
-| `dequant_scale_q_norm` | 输出 | `query_norm` 的分组反量化因子 $s^Q$，Shape 为 `(T,R/32)`。 | FLOAT8_E8M0 | ND |
+| `query_norm` | 输出 | 量化后的 *ĉ*<sup>Q</sup>，同时用于 Query 上投影，Shape 为 `(T,R)`。 | FLOAT8_E4M3FN | ND |
+| `dequant_scale_q_norm` | 输出 | `query_norm` 的分组反量化因子 *s*<sup>Q</sup>，Shape 为 `(T,R/32)`。 | FLOAT8_E8M0 | ND |
 
 正常执行时返回 `(query, query_rope, kv_cache, kr_cache, dequant_scale_q_nope, query_norm, dequant_scale_q_norm)`。其中 `kv_cache` 和 `kr_cache` 与传入的对象相同。
 
@@ -149,9 +152,9 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
 
 | 字节区间（左闭右开） | 内容 | 数据类型 | 元素个数 |
 | --- | --- | --- | ---: |
-| `[0,512)` | 压缩 KV 的量化值 $k^C$ | FLOAT8_E4M3FN | 512 |
-| `[512,640)` | 旋转后的 Key $k^R$ | BFLOAT16 | 64 |
-| `[640,656)` | KV 反量化因子 $s^{KV}$ | FLOAT | 4 |
+| `[0,512)` | 压缩 KV 的量化值 *k*<sup>C</sup> | FLOAT8_E4M3FN | 512 |
+| `[512,640)` | 旋转后的 Key *k*<sup>R</sup> | BFLOAT16 | 64 |
+| `[640,656)` | KV 反量化因子 *s*<sup>KV</sup> | FLOAT | 4 |
 
 ## 约束说明
 
