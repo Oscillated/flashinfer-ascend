@@ -256,7 +256,35 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
     t_l1sa = tla.make_tensor_like(l1sa, gm_sa_t, tla.arch.zZMxScale)
     t_l1sb = tla.make_tensor_like(l1sb, gm_sb_t, tla.arch.nNMxScale)
     tla.wait_flag(ab_ready)
-    if tla.const_expr(pair_ready is not None):
+    if tla.const_expr(inner_k == 448 and pair_ready is not None):
+        # Keep K896 in L1. Alternate two independent L0 slots at K256 and K192.
+        a0 = tla.make_tensor(l0a, tla.make_layout_with_tag((m_valid, 256), dtype_a, tla.arch.zN))
+        a1 = tla.make_tensor(l0a + 32768, tla.make_layout_with_tag((m_valid, 192), dtype_a, tla.arch.zN))
+        b0 = tla.make_tensor(l0b, tla.make_layout_with_tag((256, n_valid), dtype_b, tla.arch.nZ))
+        b1 = tla.make_tensor(l0b + 32768, tla.make_layout_with_tag((192, n_valid), dtype_b, tla.arch.nZ))
+        for within in tla.range(2):
+            offset = within * 448
+            sg = within * 14
+            tla.wait_flag(l0_free)
+            tla.copy(a0, tla.get_tile(t_l1a, tla.make_coord(0, offset), tla.make_shape(m_valid, 256)),
+                     scale=tla.get_tile(t_l1sa, tla.make_coord(0, sg), tla.make_shape(m_valid, 8)))
+            tla.copy(b0, tla.get_tile(t_l1b, tla.make_coord(offset, 0), tla.make_shape(256, n_valid)),
+                     scale=tla.get_tile(t_l1sb, tla.make_coord(sg, 0), tla.make_shape(8, n_valid)))
+            tla.set_flag(l0_ready)
+            tla.wait_flag(pair_free)
+            tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, offset + 256), tla.make_shape(m_valid, 192)),
+                     scale=tla.get_tile(t_l1sa, tla.make_coord(0, sg + 8), tla.make_shape(m_valid, 6)))
+            tla.copy(b1, tla.get_tile(t_l1b, tla.make_coord(offset + 256, 0), tla.make_shape(192, n_valid)),
+                     scale=tla.get_tile(t_l1sb, tla.make_coord(sg + 8, 0), tla.make_shape(6, n_valid)))
+            tla.set_flag(pair_ready)
+            tla.wait_flag(l0_ready)
+            tla.mmad_mx(acc, a0, b0, init_c=(kk == first_k and within == 0), unit_flag=0b10)
+            tla.set_flag(l0_free)
+            tla.wait_flag(pair_ready)
+            tla.mmad_mx(acc, a1, b1, init_c=False, unit_flag=0b11 if kk == first_k + k_tiles - 1 and within == 1 else 0b10)
+            tla.set_flag(pair_free)
+        tla.set_flag(l1_free)
+    elif tla.const_expr(pair_ready is not None):
         # Two L0 transfers share one L1 panel.
         pair_k = tile_k // 2
         pair_groups = pair_k // 32
@@ -1510,8 +1538,8 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
                 split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
-                pair_ready=up_second if dual_cq or decode_tuned else None,
-                pair_free=up_second_free if dual_cq or decode_tuned else None,
+                pair_ready=second if coarse_panel and staged_heads else (up_second if dual_cq or decode_tuned else None),
+                pair_free=second_free if coarse_panel and staged_heads else (up_second_free if dual_cq or decode_tuned else None),
             )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
