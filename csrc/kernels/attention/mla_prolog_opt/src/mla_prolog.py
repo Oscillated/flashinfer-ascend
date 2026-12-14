@@ -1718,15 +1718,19 @@ def _mla_prolog_kernel(
             )
         else:
             cq_tiles = ((mm1.origin_shape[0] + input_m - 1) // input_m) * ((mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n)
-            cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
-            cq_inner = 448 if coarse_cq else (256 if wide_input or short_d192 else 0)
+            # For the M128 LTP path a pair of K256 tiles fits in L0B.
+            # The shared slot events are drained before the upper projection.
+            dual_cq = staged_heads and split_cq and ltp_m == 128 and token_x.origin_shape[1] == 7168
+            coarse_panel = coarse_cq and not dual_cq
+            cq_k = 896 if coarse_panel else (256 if input_m == 256 and not wide_input else 512)
+            cq_inner = 448 if coarse_panel else (256 if wide_input or short_d192 else 0)
             _mx_tiles(
                 token_x, weight_dq, scale_x, scale_dq, mm1,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
                 split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
-                pair_ready=up_second if decode_tuned else None,
-                pair_free=up_second_free if decode_tuned else None,
+                pair_ready=up_second if dual_cq or decode_tuned else None,
+                pair_free=up_second_free if dual_cq or decode_tuned else None,
             )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
