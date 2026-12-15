@@ -118,13 +118,12 @@ k^C_G=\mathrm{Q8}(c^{KV}_G,s^{KV}_G).
 | `scale_w_dq` | 输入 | `weight_dq` 的反量化因子，Shape 为 `(R,H/32)`。 | FLOAT8_E8M0 | ND |
 | `scale_w_uq_qr` | 输入 | `weight_uq_qr` 的反量化因子，Shape 为 `(U,R/32)`。 | FLOAT8_E8M0 | ND |
 | `scale_w_dkv_kr` | 输入 | `weight_dkv_kr` 的反量化因子，Shape 为 `(576,H/32)`。 | FLOAT8_E8M0 | ND |
-| `eps_cq` | 属性 | 计算 *c*<sup>Q</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>cq</sub>。 | FLOAT | - |
-| `eps_ckv` | 属性 | 计算 *c*<sup>KV</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>ckv</sub>。 | FLOAT | - |
-| `qc_qr_scale` | 属性 | Query 归一化后的尺度校正因子 *α*<sub>q</sub>，在 MXFP8 量化前生效。 | FLOAT | - |
-| `kc_scale` | 属性 | 压缩 KV 归一化后的尺度校正因子 *α*<sub>kv</sub>，不作用于 *k*<sup>R</sup>。 | FLOAT | - |
-| `query_layout` | 属性 | Query 输出布局。`0` 表示分开输出，`1` 表示沿末轴合并输出。 | INT | - |
-| `weight_layout` | 属性 | 三路 MXFP8 权重的存储格式。`0` 表示 ND，`1` 表示 FRACTAL_NZ。 | INT | - |
-| `compile_only` | 可选属性 | 仅支持关键字传参，默认为 `False`。传入 `True` 时仅准备编译产物，返回 `None`。 | BOOL | - |
+| `eps_cq` | 属性 | 计算 *c*<sup>Q</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>cq</sub>，默认值为 `1e-5`。 | FLOAT | - |
+| `eps_ckv` | 属性 | 计算 *c*<sup>KV</sup> 的 RMSNorm 精度补偿项 *ϵ*<sub>ckv</sub>，默认值为 `1e-5`。 | FLOAT | - |
+| `qc_qr_scale` | 属性 | Query 归一化后的尺度校正因子 *α*<sub>q</sub>，在 MXFP8 量化前生效，默认值为 `1.0`。 | FLOAT | - |
+| `kc_scale` | 属性 | 压缩 KV 归一化后的尺度校正因子 *α*<sub>kv</sub>，仅作用于压缩 KV 分量，默认值为 `1.0`。 | FLOAT | - |
+| `query_layout` | 属性 | Query 输出布局，默认值为 `0`。`0` 表示分开输出，`1` 表示沿末轴合并输出。 | INT | - |
+| `weight_layout` | 属性 | 三路 MXFP8 权重的存储格式，默认值为 `0`。`0` 表示 ND，`1` 表示 FRACTAL_NZ。 | INT | - |
 | `query` | 输出 | 分开输出时为 *q*<sup>N</sup>，Shape 为 `(T,N,512)`。合并输出时为 [*q*<sup>N</sup>, *q*<sup>R</sup>]，Shape 为 `(T,N,576)`。 | BFLOAT16 | ND |
 | `query_rope` | 输出 | 分开输出时为 *q*<sup>R</sup>，Shape 为 `(T,N,64)`。合并输出时 Shape 为 `(0,)`。 | BFLOAT16 | ND |
 | `dequant_scale_q_nope` | 输出 | Query 以 BFLOAT16 输出，无需反量化，返回 Shape 为 `(0,)` 的空张量。 | FLOAT | ND |
@@ -167,7 +166,7 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
 - **数据类型与取值约束**
   - 所有张量须位于同一 NPU。`rope_sin` 和 `rope_cos` 必须成对传入，`kr_cache` 必须传入空张量。
   - 输入及反量化因子应为有限值。`eps_cq` 和 `eps_ckv` 应为有限正数。`qc_qr_scale` 和 `kc_scale` 应为有限值。四个属性在设备端均以 FP32 计算。
-  - `query_layout` 和 `weight_layout` 的取值均为 `0` 或 `1`。除 `compile_only` 外，参数表中的输入和属性均为必填项。
+  - `query_layout` 和 `weight_layout` 的取值均为 `0` 或 `1`。16 个输入张量均须传入。6 个属性可省略，省略时采用参数表中的默认值。
 
 - **KV Cache 约束**
   - T 大于 0 时至少提供一个缓存槽位。有效槽号 i 对应第 `i // S` 页的第 `i % S` 个槽位。测试用例使用 `S=128`。
@@ -175,7 +174,7 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
   - T、`P*S` 和索引值须在 INT32 表示范围内。建议使用连续的 `kv_cache` 和连续的 INT32 索引，减少非连续缓存回拷和索引类型转换。
 
 - **空输入与输出复用约束**
-  - `T=0` 时返回空的逐 token 输出，保留原缓存，不启动内核。`compile_only=True` 时必须提供非空输入，否则抛出 `ValueError`。
+  - `T=0` 时返回空的逐 token 输出，保留原缓存，不启动内核。
   - 连续使用同一组张量对象调用时，命中启动参数缓存可能复用输出缓冲。若需跨调用保留结果，请在下次调用前执行 `clone()`。
 
 下表列出实测覆盖的主要模型规格，其他规格需单独验证。
@@ -192,6 +191,10 @@ FLOAT8_E4M3FN、FLOAT8_E8M0 和 BFLOAT16 分别对应 `torch.float8_e4m3fn`、`t
 | --- | --- | --- |
 | Python API | [LTP 调用示例](#ltp-调用示例) | 通过 [`mla_prolog.run`](src/mla_prolog.py) 传入 PyTorch 张量，计算 Query 并原地更新 KV Cache。 |
 | Python API 预编译 | [动态 token 数](#动态-token-数) | 通过 `run(..., compile_only=True)` 准备编译产物，不启动 MLA 内核，不写入 KV Cache。 |
+
+按原有顺序显式传入全部属性的调用方式保持不变。只传入 16 个张量时，权重按 ND 读取，Query 的 NoPE 和 RoPE 分开输出。可用关键字单独覆盖属性，例如 LTP 合并输出需指定 `query_layout=1`，使用 NZ 权重需指定 `weight_layout=1`。
+
+`compile_only` 是 Python API 的预编译开关，仅支持关键字传参，默认值为 `False`。设为 `True` 时只准备或复用编译产物，返回 `None`，不执行 MLA 计算，也不更新缓存。预编译要求 `T > 0`，传入空样例会抛出 `ValueError`。
 
 ### LTP 调用示例
 
@@ -254,7 +257,7 @@ assert q_norm.shape == (T, R) and norm_scale.shape == (T, R // 32)
 
 同一进程内，固定设备、核数、模型维度、数据类型、权重布局及 Query 布局后，所有非空 T 共享一个 CATLASS 编译对象。切换 Decode 和 Prefill、跨越分块阈值、改变 KV 缓存页数均复用该对象。每次按实际 T 分配输出和临时空间。空输入直接返回空输出，不编译也不启动内核。
 
-若希望首个请求也避开编译开销，可在每个推理进程选定设备、准备好权重后，以任意合法的非空样例预编译一次。下例的 `example_args` 和 `request_args` 均按参数表顺序传入前 22 项。变更 T 时，需同步调整 `token_x`、`scale_x`、`rope_sin`、`rope_cos`、`cache_index` 的首维，并确保缓存能容纳新的槽号。
+若希望首个请求也避开编译开销，可在每个推理进程选定设备、准备好权重后，以任意合法的非空样例预编译一次。下例的 `example_args` 和 `request_args` 均按参数表顺序传入 16 个张量及所需的后续属性，预编译和推理时须使用相同的权重布局与 Query 布局。变更 T 时，需同步调整 `token_x`、`scale_x`、`rope_sin`、`rope_cos`、`cache_index` 的首维，并确保缓存能容纳新的槽号。
 
 ```python
 from mla_prolog import run  # 将本算子的 src 目录加入 Python 模块搜索路径
