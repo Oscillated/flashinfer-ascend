@@ -311,6 +311,10 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
             tla.set_flag(pair_free)
         tla.set_flag(l1_free)
     elif tla.const_expr(pair_ready is not None):
+        # With Q already resident, select this K tile before splitting it across L0 banks.
+        if tla.const_expr(resident_a):
+            t_l1a = tla.get_tile(full_a, tla.make_coord(0, kk * tile_k), tla.make_shape(m_valid, tile_k))
+            t_l1sa = tla.get_tile(full_sa, tla.make_coord(0, kk * sk), tla.make_shape(m_valid, sk))
         # Two L0 transfers share one L1 panel.
         pair_k = tile_k // 2
         pair_groups = pair_k // 32
@@ -320,20 +324,27 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
         sb_shape = tla.make_shape(pair_groups, n_valid)
         a_layout = tla.make_layout_with_tag((m_valid, pair_k), dtype_a, tla.arch.zN)
         b_layout = tla.make_layout_with_tag((pair_k, n_valid), dtype_b, tla.arch.nZ)
+        # Each bank holds six M32 K128 Q panels. MM4 owns the last 16 KiB.
+        # For 33..64 rows only the leading panel of each bank is reused.
+        if tla.const_expr(pinned_a):
+            if gm_a.origin_shape[0] <= 32:
+                l0a = l0a + kk * 32 * pair_k
         a0 = tla.make_tensor(l0a, a_layout)
-        a1 = tla.make_tensor(l0a + 256 * 128, a_layout)
+        a1 = tla.make_tensor(l0a + (6 * 32 * pair_k if pinned_a else 256 * 128), a_layout)
         b0 = tla.make_tensor(l0b, b_layout)
         b1 = tla.make_tensor(l0b + pair_k * tile_n, b_layout)
         tla.wait_flag(l0_free)
-        tla.copy(a0, tla.get_tile(t_l1a, tla.make_coord(0, 0), a_shape),
-                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, 0), sa_shape))
+        if not pinned_a or first_a or gm_a.origin_shape[0] > 32:
+            tla.copy(a0, tla.get_tile(t_l1a, tla.make_coord(0, 0), a_shape),
+                     scale=tla.get_tile(t_l1sa, tla.make_coord(0, 0), sa_shape))
         tla.copy(b0, tla.get_tile(t_l1b, tla.make_coord(0, 0), b_shape),
                  scale=tla.get_tile(t_l1sb, tla.make_coord(0, 0), sb_shape))
         tla.set_flag(l0_ready)
         if tla.const_expr(pair_free is not None):
             tla.wait_flag(pair_free)
-        tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, pair_k), a_shape),
-                 scale=tla.get_tile(t_l1sa, tla.make_coord(0, pair_groups), sa_shape))
+        if not pinned_a or first_a or gm_a.origin_shape[0] > 32:
+            tla.copy(a1, tla.get_tile(t_l1a, tla.make_coord(0, pair_k), a_shape),
+                     scale=tla.get_tile(t_l1sa, tla.make_coord(0, pair_groups), sa_shape))
         tla.copy(b1, tla.get_tile(t_l1b, tla.make_coord(pair_k, 0), b_shape),
                  scale=tla.get_tile(t_l1sb, tla.make_coord(pair_groups, 0), sb_shape))
         tla.set_flag(pair_ready)
@@ -377,18 +388,13 @@ def _mx_stage_math(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, l0a, l0b, acc
             tla.set_flag(l0_free)
         tla.set_flag(l1_free)
     else:
-        if tla.const_expr(pinned_a):
-            # For M <= 32 all six K256 panels fit below the absorption slot.
-            if gm_a.origin_shape[0] <= 32:
-                l0a = l0a + kk * 32 * tile_k
         t_l0a = tla.make_tensor_like(l0a, t_l1a, tla.arch.zN)
         t_l0b = tla.make_tensor_like(l0b, t_l1b, tla.arch.nZ)
         tla.wait_flag(l0_free)
         if tla.const_expr(resident_a):
             chunk_a = tla.get_tile(full_a, tla.make_coord(0, kk * tile_k), tla.make_shape(m_valid, tile_k))
             chunk_sa = tla.get_tile(full_sa, tla.make_coord(0, kk * sk), tla.make_shape(m_valid, sk))
-            if not pinned_a or first_a or gm_a.origin_shape[0] > 32:
-                tla.copy(t_l0a, chunk_a, scale=chunk_sa)
+            tla.copy(t_l0a, chunk_a, scale=chunk_sa)
         else:
             tla.copy(t_l0a, t_l1a, scale=t_l1sa)
         tla.copy(t_l0b, t_l1b, scale=t_l1sb)
@@ -579,9 +585,16 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             qr_gm = tla.get_tile(gm_c_t, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
             tla.set_flag(mad_done)
             tla.wait_flag(mad_done)
-            tla.copy(qr_gm, qr_acc)
-            tla.copy(qc, qc_acc)
-            tla.set_flag(fix_done)
+            # With disjoint L0C slots, MM4 may read Qc while FIX writes the rotary slice.
+            # The vector notification below must stay after the rotary write.
+            if tla.const_expr(absorb_slot != 0):
+                tla.copy(qc, qc_acc)
+                tla.set_flag(fix_done)
+                tla.copy(qr_gm, qr_acc)
+            else:
+                tla.copy(qr_gm, qr_acc)
+                tla.copy(qc, qc_acc)
+                tla.set_flag(fix_done)
             phase = block // cores
             if tla.const_expr(released is not None):
                 phase = phase % 3
@@ -1506,9 +1519,9 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
     reuse_d192 = long_d192 or decode_d192
     wide_input = input_m == 256 and not ltp_ring
     absorb_m64 = staged_heads and ltp_m == 64
-    up_second = second if ltp_m >= 128 or decode_tuned or long_d192 else None
-    up_second_free = second_free if ltp_m == 128 or decode_tuned or long_d192 else None
-    publish_cq = long_d192 or (staged_heads and coarse_cq)
+    up_second = second if staged_heads or reuse_d192 else None
+    up_second_free = second_free if absorb_m64 or ltp_m == 128 or reuse_d192 else None
+    publish_cq = short_d192 or long_d192 or (decode_d192 and not decode_tuned) or (staged_heads and coarse_cq)
     vectors = 2
     # Byte offsets are static per schedule. A/B panels are multiples of 16 KiB.
     # Scales use 1 byte per 32 elements. The largest path (long D192) uses 510 KiB.
@@ -1544,11 +1557,16 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
     l0b_f = tla.recast_ptr(l0b, dtype=tla.BFloat16)
     if tla.const_expr(cube):
         if tla.const_expr(long_d192):
-            cq_tiles = ((mm1.origin_shape[0] + 255) // 256) * (mm1.origin_shape[1] // 256)
+            # With one or two row blocks, N192 distributes MM1 and MM2 over
+            # 14 or 28 Cubes. Wider grids keep N256 to avoid an extra wave.
+            dq_n = tla.as_numeric(256)
+            if mm1.origin_shape[0] <= 512:
+                dq_n = tla.as_numeric(192)
+            cq_tiles = ((mm1.origin_shape[0] + 255) // 256) * ((mm1.origin_shape[1] + dq_n - 1) // dq_n)
             _mx_tiles(
                 token_x, weight_dq, scale_x, scale_dq, mm1,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
-                mx1, 0, False, small_q, small_q_scale, 256, 256, tile_m=256,
+                mx1, 0, False, small_q, small_q_scale, 256, dq_n, tile_m=256,
                 pair_ready=up_second, pair_free=up_second_free,
             )
         else:
@@ -1564,8 +1582,8 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
                 mx1, 0, False, small_q, small_q_scale, cq_k, cq_tile_n,
                 split_k=split_cq or short_d192, tile_m=input_m, inner_k=cq_inner,
-                pair_ready=second if coarse_panel and staged_heads else (up_second if dual_cq or decode_tuned else None),
-                pair_free=second_free if coarse_panel and staged_heads else (up_second_free if dual_cq or decode_tuned else None),
+                pair_ready=second if coarse_panel and staged_heads else (up_second if dual_cq or decode_d192 else None),
+                pair_free=second_free if coarse_panel and staged_heads else (up_second_free if dual_cq or decode_d192 else None),
             )
         if tla.const_expr(publish_cq):
             # Mark inactive Cq Cubes immediately. The wait on FIX leaves their
@@ -1574,10 +1592,15 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
             tla.cross_core_wait_flag(cq_producers, tla.pipes.FIX)
             _head_ready(cq_for_norm)
         if tla.const_expr(long_d192):
+            kv_n = tla.as_numeric(192)
+            # Four row blocks fill the first wave with MM1. Use 24 Cubes
+            # for MM2 in the next wave, overlapping Query RMSNorm.
+            if mm1.origin_shape[0] > 768 and mm1.origin_shape[0] <= 1024:
+                kv_n = tla.as_numeric(96)
             _mx_tiles(
                 token_x, weight_dkv, scale_x, scale_dkv, mm2,
                 l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c,
-                mx2, cq_tiles, False, small_q, small_q_scale, 256, 192, tile_m=256,
+                mx2, cq_tiles, False, small_q, small_q_scale, 256, kv_n, tile_m=256,
                 pair_ready=up_second, pair_free=up_second_free,
             )
         elif tla.const_expr(split_cq or input_m == 256):
@@ -1589,7 +1612,7 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
             )
         else:
             _mx_tiles(token_x, weight_dkv, scale_x, scale_dkv, mm2, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, mx2, cq_tiles, False, small_q, small_q_scale, 512,
-                      pair_ready=up_second if decode_tuned else None,
+                      pair_ready=up_second if decode_d192 else None,
                       pair_free=up_second_free if decode_d192 else None)
         if tla.const_expr(not publish_cq):
             tla.sync_all()
@@ -1676,7 +1699,7 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
                     tla.recast_ptr(l1b2, dtype=tla.BFloat16),
                     l0a_f, l0b_f, bf, ready, mad_done, fix_done, b_next_ready, retire,
                 ),
-                tile_m=_TM,
+                tile_m=_TM, pair_ready=up_second, pair_free=up_second_free,
             )
         else:
             if tla.const_expr(long_d192):
