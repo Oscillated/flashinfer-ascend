@@ -200,7 +200,7 @@ def _bind_scale_inplace(scale):
 
 
 @tla.jit
-def _mx_stage_load(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, kk, sk, ab_ready, l1_free, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_head):
+def _mx_stage_load(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, kk, sk, ab_ready, l1_free, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_head, skip_weight=False):
     """GM to one L1 buffer. The matching math stage waits ``ab_ready``."""
     dtype_a = gm_a.ptr.dtype
     dtype_b = gm_b.ptr.dtype
@@ -239,8 +239,9 @@ def _mx_stage_load(gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, bl
         if first_head or kk >= cache_first_panels or not cache_first_panels:
             tla.copy(tla.tile_view(t_l1a, tla.make_shape(m_valid, k_valid), tla.make_coord(0, 0)), gm_a_t)
             tla.copy(t_l1sa, gm_sa_t)
-    tla.copy(tla.tile_view(t_l1b, tla.make_shape(k_valid, n_valid), tla.make_coord(0, 0)), gm_b_t)
-    tla.copy(t_l1sb, gm_sb_t)
+    if not skip_weight:
+        tla.copy(tla.tile_view(t_l1b, tla.make_shape(k_valid, n_valid), tla.make_coord(0, 0)), gm_b_t)
+        tla.copy(t_l1sb, gm_sb_t)
     if k_l0 > k_valid:
         tla.get_tile(t_l1a, tla.make_coord(0, k_valid), tla.make_shape(m_valid, k_l0 - k_valid)).fill(0)
         tla.get_tile(t_l1b, tla.make_coord(k_valid, 0), tla.make_shape(k_l0 - k_valid, n_valid)).fill(0)
@@ -444,7 +445,7 @@ def _prefetch_first_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m, he
 
 
 @tla.jit
-def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, released=None, absorb_events=None, inner_k=0, cache_first_panels=False, pair_ready=None, next_head_weight=None, absorb_slot=0, pair_free=None, pinned_a=False, decode_absorb_slot=0):
+def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, l1sa2, l1sb2, l0a, l0b, l0c, flags, tile_offset, resident_a, full_a_ptr, full_sa_ptr, tile_k, tile_n=_TN, chain=None, split_k=False, tile_m=_TM, released=None, absorb_events=None, inner_k=0, cache_first_panels=False, pair_ready=None, next_head_weight=None, absorb_slot=0, pair_free=None, pinned_a=False, decode_absorb_slot=0, norm_signal=None):
     """One MXFP8 GEMM. Two L1 buffers let the next K tile load during L1 to L0."""
     ab0, ab1, l0_ready, l1_0, l1_1, l0_avail = flags
     sa_rows = gm_sa.origin_shape[0]
@@ -484,6 +485,12 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
     sk = (tile_k // 32 + 1) // 2 * 2
     cores = tla.arch.block_num()
     first = (tla.arch.block_idx() + cores - tile_offset % cores) % cores
+    if tla.const_expr(norm_signal is not None):
+        # Short LTP has 96 heads for 32 Cubes. Each owns one complete first
+        # panel. Queue its Wuq and scale before waiting for Qnorm on MTE2.
+        # The normal ab0 event below covers both that panel and its Q input.
+        _load_next_head_weight(gm_b, gm_sb, first, (l1b, l1sb), None, tile_n)
+        tla.cross_core_wait_flag(norm_signal, tla.pipes.MTE2)
     full_a = tla.make_tensor_like(full_a_ptr, gm_a, tla.arch.zN)
     full_sa = tla.make_tensor_like(full_sa_ptr, gm_sa, tla.arch.zZMxScale)
     if tla.const_expr(resident_a):
@@ -531,7 +538,8 @@ def _mx_tiles(gm_a, gm_b, gm_sa, gm_sb, gm_c, l1a, l1b, l1sa, l1sb, l1a2, l1b2, 
             tla.set_flag(pair_free)
         if not preloaded:
             _mx_stage_load(
-                gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, first_k, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row
+                gm_a, gm_b, gm_sa, gm_sb, l1a, l1b, l1sa, l1sb, block_row, block_col, first_k, sk, ab0, l1_0, resident_a, tile_k, tile_n, tile_m, cache_first_panels, first_in_row,
+                skip_weight=(block == first) if tla.const_expr(norm_signal is not None) else False,
             )
         for local_k in tla.range(0, k_tiles, 1):
             kk = first_k + local_k
@@ -633,7 +641,8 @@ def _load_next_head_weight(weight, scale, head, l1, ready, cols=256):
     sb = tla.make_tensor_like(l1[1], scale_tile, tla.arch.nNMxScale)
     tla.copy(b, tile)
     tla.copy(sb, scale_tile)
-    tla.set_flag(ready)
+    if tla.const_expr(ready is not None):
+        tla.set_flag(ready)
 
 
 @tla.jit
@@ -1504,7 +1513,7 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
     ) = scratch
     (
         mx1, mx2, mx3, bf, mad_done, fix_done, b_next_ready, retire, ready, absorb_events,
-        release_flags, cq_producers, cq_for_norm, second, second_free,
+        release_flags, cq_producers, cq_for_norm, second, second_free, consumer_events,
     ) = events
     rows = token_x.origin_shape[0]
     rank = query_norm.origin_shape[1]
@@ -1522,6 +1531,8 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
     up_second = second if staged_heads or reuse_d192 else None
     up_second_free = second_free if absorb_m64 or ltp_m == 128 or reuse_d192 else None
     publish_cq = short_d192 or long_d192 or (decode_d192 and not decode_tuned) or (staged_heads and coarse_cq)
+    split_norm = staged_heads and coarse_cq
+    ckv_done, ckv_ready, norm_done, norm_ready = consumer_events
     vectors = 2
     # Byte offsets are static per schedule. A/B panels are multiples of 16 KiB.
     # Scales use 1 byte per 32 elements. The largest path (long D192) uses 510 KiB.
@@ -1616,7 +1627,16 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
                       pair_free=up_second_free if decode_d192 else None)
         if tla.const_expr(not publish_cq):
             tla.sync_all()
-        tla.sync_all()
+        if tla.const_expr(split_norm):
+            # Input tiles have released L1 and L0A/B. Protect the L0C reuse
+            # locally, without stalling MTE2 on the other Ckv producers.
+            tla.set_flag(retire[2])
+            tla.wait_flag(retire[2])
+            tla.cross_core_set_flag(ckv_done, tla.pipes.FIX)
+            tla.cross_core_wait_flag(ckv_done, tla.pipes.FIX)
+            _head_ready(ckv_ready)
+        else:
+            tla.sync_all()
         if tla.const_expr(short_d192):
             next_head_weight = (
                 extra, tla.recast_ptr(extra + 256 * 256, dtype=tla.Float8E8M0),
@@ -1657,7 +1677,7 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
                 cache_first_panels=6 if ltp_m == 128 else (2 if ltp_m == 256 else 0),
                 pair_ready=up_second, absorb_slot=ltp_m * 192 if ltp_m == 128 or absorb_m64 else 0,
                 pair_free=up_second_free, pinned_a=pin_q,
-                next_head_weight=next_weights,
+                next_head_weight=next_weights, norm_signal=norm_ready if split_norm else None,
             )
         elif tla.const_expr(dcp_m):
             _mx_tiles(
@@ -1737,7 +1757,14 @@ def _schedule(tensors, scratch, events, cube, *, ltp_m=0, dcp_m=0, split_cq=Fals
             cast_f, cast_b, cast_scratch, norm_gamma, norm_eps, norm_alpha, norm_inv, norm_codes, cq_partial, vectors, (cq_tile_n == 192) or (wide_input and staged_heads and split_cq) or (staged_heads and ltp_m == 128) or absorb_m64 or reuse_d192,
         )
         tla.pipe_barrier(tla.pipes.ALL)
-        tla.sync_all()
+        if tla.const_expr(split_norm):
+            # Both DMA bytes and SIMT-written scales precede the all-Vector join.
+            tla.cross_core_set_flag(norm_done, tla.pipes.MTE3)
+            tla.cross_core_wait_flag(norm_done, tla.pipes.MTE3)
+            _head_ready_vector(norm_ready)
+            _wait_head(ckv_ready)
+        else:
+            tla.sync_all()
         _simd_kv_cache(
             mm2, sin, cos, index, cache,
             cast_f, kv_gamma, kv_params, cast_scratch, norm_codes, pack, cq_partial if not short_d192 else None, vectors,
@@ -2011,9 +2038,18 @@ def _mla_prolog_kernel(
         l1, l0a, l0b, l0c, pack, cast_f, cq_partial, cast_b, cast_scratch, norm_gamma,
         norm_eps, norm_alpha, norm_inv, kv_gamma, kv_params, norm_codes, rope_fp, rope_trig,
     )
+    if tla.const_expr(family == _LTP):
+        consumer_events = (
+            tla.cross_flag("ckv_producers_done", mode=0),
+            tla.cross_flag("ckv_for_norm", mode=2),
+            tla.cross_flag("query_norm_producers_done", mode=0),
+            tla.cross_flag("norm_for_up", mode=2),
+        )
+    else:
+        consumer_events = (None, None, None, None)
     events = (
         mx1, mx2, mx3, bf, mad_done, fix_done, b_next_ready, retire, ready, absorb_events,
-        released, cq_producers, cq_for_norm, up_second, up_second_free,
+        released, cq_producers, cq_for_norm, up_second, up_second_free, consumer_events,
     )
     with tla.cube():
         _dispatch(tensors, scratch, events, rows, family, True)
